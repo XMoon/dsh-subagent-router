@@ -84,6 +84,7 @@ Append-only after the reusable request prefix.
 - **Only configured LLM adapters/routes can be used** — the child route must resolve at request time; `provider`/`model` validity may fail only when the child's route is resolved (no `listModels()` hard whitelist by design).
 - **Continuation controls require the official control tool** — `send_message` / `list_agents` / `interrupt_agent` come from `@deepseek-ai/dsh-tool-subagent-control`, mounted separately.
 - **One-shot output is not streamed** — the run's final output is returned once the child settles; intermediate steps stay in the child's transcript.
+- **Output schema uses the DSH tools value-schema dialect** — the canonical one-shot `output` is `{ type: 'array', items: { type: 'json' } }`, where `'json'` is `@deepseek-ai/dsh-tools`'s Schemastery-based value type (the same dialect the official `tool-subagent` uses), not a bare JSON-Schema keyword; only DSH's tool registry consumes it.
 
 ## Development
 

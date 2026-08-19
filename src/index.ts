@@ -328,8 +328,11 @@ export function apply(ctx: Context, config: Config): void {
             : outputValueText(value.output),
         }],
       },
-      // Children never mutate the parent session; the one parent-owned write
-      // is the synchronous startContinuable inbox insertion.
+      // Children never mutate the parent session. The continuable path's only
+      // parent-owned write is the synchronous startContinuable inbox insertion;
+      // the one-shot path's child-session creation is serialized by the
+      // subagent service (DSH's own parallel-delegation tests cover it), so
+      // sibling delegations may overlap under the loop's rolling pool.
       isConcurrencySafe: () => true,
       async execute(args, exec) {
         const parent = exec.agent

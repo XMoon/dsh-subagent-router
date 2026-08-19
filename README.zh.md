@@ -84,6 +84,7 @@
 - **只能使用已配置的 LLM adapter/route** —— 子 agent 路由必须在请求时解析;`provider`/`model` 有效性可能直到子 agent 路由解析时才失败(按设计不做 `listModels()` 硬白名单)。
 - **继续控制需要官方 control 工具** —— `send_message` / `list_agents` / `interrupt_agent` 来自 `@deepseek-ai/dsh-tool-subagent-control`,需单独挂载。
 - **one-shot 输出不流式** —— run 的最终输出在子 agent settle 后一次返回;中间步骤留在子 agent 的 transcript 中。
+- **输出 schema 使用 DSH tools 的 value-schema 方言** —— 规范 one-shot `output` 是 `{ type: 'array', items: { type: 'json' } }`,其中 `'json'` 是 `@deepseek-ai/dsh-tools` 基于 Schemastery 的 value 类型(官方 `tool-subagent` 使用的同一方言),不是裸 JSON-Schema 关键字;只有 DSH 的 tool registry 消费它。
 
 ## 开发(Development)
 
