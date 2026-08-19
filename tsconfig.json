@@ -1,0 +1,31 @@
+{
+  // Development typecheck over src/ + tests/. Dependencies resolve through
+  // node_modules (npm registry @deepseek-ai/dsh-* packages), whose published
+  // declarations carry .ts-extension relative imports that this compiler
+  // setting resolves to the sibling .d.ts files.
+  "compilerOptions": {
+    "target": "es2024",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "declaration": true,
+    "sourceMap": true,
+    "declarationMap": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "types": ["node"],
+    "noEmit": true
+  },
+  "include": [
+    "src",
+    "tests"
+  ]
+}

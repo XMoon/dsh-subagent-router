@@ -1,0 +1,15 @@
+{
+  // Publication build: emit only the package's own src/ to lib/.
+  // Peer imports (@deepseek-ai/*) stay external — the DSH host provides them
+  // at runtime.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "lib/types",
+    "types": ["node"]
+  },
+  "include": [
+    "src"
+  ]
+}
