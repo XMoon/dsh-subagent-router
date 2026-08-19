@@ -1,7 +1,7 @@
 {
   "name": "@xmoon76/dsh-subagent-router",
   "description": "DSH model-facing delegation tool that routes continuable/one-shot subagents to a model-selected LLM provider and model",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publishConfig": {
     "access": "public"
   },
