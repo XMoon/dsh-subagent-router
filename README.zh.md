@@ -86,17 +86,28 @@
 - **one-shot 输出不流式** —— run 的最终输出在子 agent settle 后一次返回;中间步骤留在子 agent 的 transcript 中。
 - **输出 schema 使用 DSH tools 的 value-schema 方言** —— 规范 one-shot `output` 是 `{ type: 'array', items: { type: 'json' } }`,其中 `'json'` 是 `@deepseek-ai/dsh-tools` 基于 Schemastery 的 value 类型(官方 `tool-subagent` 使用的同一方言),不是裸 JSON-Schema 关键字;只有 DSH 的 tool registry 消费它。
 
+## 安装(以 DSH profile bundle 方式)
+
+本包以 DSH **profile bundle** 形式发布:其 `cordis.patch.yml`(`dsh.bundle.patch`)会在 profile 组合中自动插入 `tool-subagent-router` 行。前提是 profile 的 bundles 包含 `@deepseek-ai/dsh-base`(所有官方 `web`/`headless` 模板都满足)——`subagents` 注册表及其 `spawn` 后端来自该 base 层。
+
+```sh
+dsh plugin --profile <name> add @xmoon76/dsh-subagent-router
+```
+
+该命令把包安装进 profile,并把它加入 profile 的 `dsh.profile.bundles` 层列表;下次启动时其 patch 按下方默认配置插入 `tool-subagent-router` 行。若要覆盖默认值,在 profile 自己的 `cordis.patch.yml` 里 patch 同一行 id(patch 会替换该行整个 `config`):
+
+```yaml
+- id: tool-subagent-router
+  config:
+    allowedProviders:
+      - deepseek-official
+```
+
 ## 开发(Development)
 
 ### 前置条件
 
 Node.js ≥ 22 与 npm。所有 DSH peer 依赖都从 npm registry 解析(`@deepseek-ai/dsh-*` `0.1.0-rc.x`),因此不需要 `deepseek-harness` checkout。
-
-### 安装
-
-```sh
-npm install
-```
 
 ### 门禁(Gates)
 

@@ -1,0 +1,16 @@
+# The dsh-subagent-router bundle patch: an overlay over the dsh-base layer.
+# The `subagents` registry and its spawn/fork backends come from dsh-base;
+# this bundle only adds the model-facing delegation tool row. Later layers
+# (the profile's own cordis.patch.yml, home-level patches, --patch overlays)
+# override these rows by id; a patch replaces the targeted row's whole
+# `config`, so a row whose value differs by deployment belongs in the user's
+# patch, not here.
+
+- insert:
+    - id: tool-subagent-router
+      name: '@xmoon76/dsh-subagent-router'
+      config:
+        subagentProvider: spawn
+        toolName: subagent_start
+        executionMode: continuable
+        maxDepth: 3

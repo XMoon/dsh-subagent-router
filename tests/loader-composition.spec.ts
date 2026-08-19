@@ -7,13 +7,15 @@
  */
 
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import Include from '@deepseek-ai/cordis-plugin-include'
+import Include, { entryListSchema, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
+import * as yaml from 'js-yaml'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { CallId, LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm'
@@ -26,6 +28,14 @@ import * as SubagentSpawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { textResponse } from './harness.ts'
+
+/** The shipped bundle patch, parsed with the Loader entry-list dialect. */
+function bundlePatch(): PatchOptions[] {
+  const source = readFileSync(resolve(import.meta.dirname, '..', 'cordis.patch.yml'), 'utf8')
+  const document = yaml.load(source, { schema: entryListSchema })
+  if (!Array.isArray(document)) throw new Error('cordis.patch.yml: root must be a patch list')
+  return document as PatchOptions[]
+}
 
 /** Scripted adapter whose requests are recorded for assertions. */
 class RecordingAdapter extends LlmAdapter {
@@ -62,7 +72,7 @@ afterEach(async () => {
   root = undefined
 })
 
-async function loadYaml(lines: readonly string[]): Promise<Context> {
+async function loadYaml(lines: readonly string[], patches?: PatchOptions[]): Promise<Context> {
   root = await mkdtemp(join(tmpdir(), 'dsh-subagent-router-loader-'))
   const configPath = join(root, 'cordis.yml')
   await writeFile(configPath, [...lines, ''].join('\n'))
@@ -92,7 +102,10 @@ async function loadYaml(lines: readonly string[]): Promise<Context> {
   } as unknown as NonNullable<typeof ctx.loader.internal>
   await ctx.loader.create({
     name: 'cordis:include',
-    config: { path: pathToFileURL(configPath).href },
+    config: {
+      path: pathToFileURL(configPath).href,
+      ...patches !== undefined ? { patches } : {},
+    },
   })
   await ctx.loader.await()
   return ctx
@@ -235,5 +248,23 @@ describe('real Loader composition', () => {
     expect(result.isError).toBe(true)
     expect(result.content.filter(b => b.type === 'text').map(b => b.text).join(''))
       .toContain('not allowed')
+  })
+
+  it('mounts the router row from the shipped bundle patch layer', async () => {
+    // The profile composes a base topology (the dsh-base layer analogue) and
+    // the bundle's patch on top — the same layered mechanism the profile
+    // composer uses (applyEntryPatches over the base entry list). The bundle's
+    // own cordis.patch.yml supplies the router row.
+    context = await loadYaml([...SERVICE_TOPOLOGY], bundlePatch())
+
+    const ctx = context
+    if (ctx === undefined) throw new Error('expected a loaded context')
+    expect([...ctx.loader.entries()].some(entry => entry.options.name === '@xmoon76/dsh-subagent-router'))
+      .toBe(true)
+
+    const schema = ctx.tools.schemas().find(s => s.name === 'subagent_start')
+    expect(schema).toBeDefined()
+    const props = (schema!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
+    expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider'])
   })
 })

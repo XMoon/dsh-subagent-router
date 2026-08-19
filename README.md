@@ -86,6 +86,31 @@ Append-only after the reusable request prefix.
 - **One-shot output is not streamed** — the run's final output is returned once the child settles; intermediate steps stay in the child's transcript.
 - **Output schema uses the DSH tools value-schema dialect** — the canonical one-shot `output` is `{ type: 'array', items: { type: 'json' } }`, where `'json'` is `@deepseek-ai/dsh-tools`'s Schemastery-based value type (the same dialect the official `tool-subagent` uses), not a bare JSON-Schema keyword; only DSH's tool registry consumes it.
 
+## Installation (as a DSH profile bundle)
+
+This package ships as a DSH **profile bundle**: its `cordis.patch.yml`
+(`dsh.bundle.patch`) inserts the `tool-subagent-router` row into the profile
+composition automatically. Requires a profile whose bundles include
+`@deepseek-ai/dsh-base` (every shipped `web`/`headless` template does) — the
+`subagents` registry and its `spawn` backend come from that base layer.
+
+```sh
+dsh plugin --profile <name> add @xmoon76/dsh-subagent-router
+```
+
+The command installs the package into the profile and adds it to the profile's
+`dsh.profile.bundles` layer list; on the next boot its patch inserts the
+`tool-subagent-router` row with the defaults below. To override defaults, patch
+the same row id in the profile's own `cordis.patch.yml` (a patch replaces the
+row's whole `config`):
+
+```yaml
+- id: tool-subagent-router
+  config:
+    allowedProviders:
+      - deepseek-official
+```
+
 ## Development
 
 ### Prerequisites
@@ -93,12 +118,6 @@ Append-only after the reusable request prefix.
 Node.js ≥ 22 and npm. All DSH peer dependencies resolve from the npm registry
 (`@deepseek-ai/dsh-*` `0.1.0-rc.x`), so no `deepseek-harness` checkout is
 required.
-
-### Setup
-
-```sh
-npm install
-```
 
 ### Gates
 

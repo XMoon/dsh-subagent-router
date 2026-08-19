@@ -22,14 +22,21 @@
       "types": "./lib/types/invariant.d.ts",
       "default": "./lib/invariant.js"
     },
+    "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/index.js",
     "lib/invariant.js",
+    "cordis.patch.yml",
     "lib/types/**/*.d.ts"
   ],
   "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/copy-lib.mjs",
     "typecheck": "tsc -p tsconfig.json",
@@ -69,8 +76,10 @@
     "@deepseek-ai/dsh-tool-subagent-control": "^0.1.0-rc.8",
     "@deepseek-ai/dsh-tools": "^0.1.0-rc.8",
     "@deepseek-ai/schemastery": "^3.18.1",
+    "@types/js-yaml": "^4.0.9",
     "@types/node": "^22.20.0",
     "@vitest/coverage-v8": "^4.1.8",
+    "js-yaml": "^4.1.0",
     "oxlint": "^1.76.0",
     "tsx": "^4.22.4",
     "typescript": "^6.0.3",

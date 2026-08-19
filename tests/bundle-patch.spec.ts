@@ -1,0 +1,97 @@
+/**
+ * Bundle-patch suite for `@xmoon76/dsh-subagent-router`: validates the
+ * shipped `cordis.patch.yml` against the DSH bundle contract the way
+ * `verify-cordis-config` does in the harness repo — every patch row's plugin
+ * package must resolve from the bundle manifest's own `dependencies` (a
+ * bundle may mount itself without declaring itself), and the file must parse
+ * as a Loader entry list.
+ * @module tests/bundle-patch
+ */
+
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
+import * as yaml from 'js-yaml'
+import { describe, expect, it } from 'vitest'
+
+const ROOT = resolve(import.meta.dirname, '..')
+const PATCH_PATH = resolve(ROOT, 'cordis.patch.yml')
+
+interface PackageManifest {
+  name?: string
+  dependencies?: Record<string, string>
+}
+
+function readManifest(): PackageManifest {
+  return JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')) as PackageManifest
+}
+
+interface PatchRow {
+  id?: string
+  insert?: unknown[]
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object'
+}
+
+function parsePatch(): unknown[] {
+  const source = readFileSync(PATCH_PATH, 'utf8')
+  const document = yaml.load(source, { schema: entryListSchema })
+  if (!Array.isArray(document)) throw new Error('cordis.patch.yml: root must be a patch list')
+  return document
+}
+
+/** Collect every row `name` across a patch document, including inside `insert` lists. */
+function rowNames(entries: unknown[]): string[] {
+  const names: string[] = []
+  const walk = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item)
+      return
+    }
+    if (!isRecord(value)) return
+    if (typeof value.name === 'string') names.push(value.name)
+    for (const child of Object.values(value)) walk(child)
+  }
+  walk(entries)
+  return names
+}
+
+describe('cordis.patch.yml bundle contract', () => {
+  it('parses with the Loader entry-list dialect', () => {
+    const document = parsePatch()
+    expect(document.length).toBeGreaterThan(0)
+  })
+
+  it('inserts exactly the tool-subagent-router row, uniquely', () => {
+    const rows = parsePatch().flatMap(entry => {
+      const record = entry as PatchRow
+      return record.insert !== undefined && Array.isArray(record.insert)
+        ? record.insert
+        : [entry]
+    })
+    expect(rows.map(row => isRecord(row) ? row.id : undefined)).toEqual(['tool-subagent-router'])
+  })
+
+  it('declares every inserted plugin package in the bundle dependencies (self allowed)', () => {
+    const manifest = readManifest()
+    const dependencies = manifest.dependencies ?? {}
+    const names = rowNames(parsePatch())
+    expect(names.length).toBeGreaterThan(0)
+    for (const name of names) {
+      if (name === manifest.name) continue
+      expect(name in dependencies, `${name} must be declared in dependencies`).toBe(true)
+    }
+  })
+
+  it('keeps the patch layer free of rows the dsh-base layer already mounts', () => {
+    // The spawn/fork backends and the `subagents` registry are dsh-base rows;
+    // re-inserting them here would collide with the base layer.
+    const names = new Set(rowNames(parsePatch()))
+    expect(names.has('@deepseek-ai/dsh-subagent')).toBe(false)
+    expect(names.has('@deepseek-ai/dsh-subagent-spawn-in-process')).toBe(false)
+    expect(names.has('@deepseek-ai/dsh-subagent-fork-in-process')).toBe(false)
+    expect(names.has('@deepseek-ai/dsh-tool-subagent-control')).toBe(false)
+  })
+})
