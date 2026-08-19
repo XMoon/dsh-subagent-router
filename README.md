@@ -4,6 +4,85 @@ English | [中文](README.zh.md)
 
 A model-facing DSH plugin that starts a **subagent on a model-selected LLM provider and model**. The model picks the route (`provider`/`model`); the deployment owns the subagent backend (`subagentProvider`, default `spawn`), the lifecycle mode (`executionMode`), and the route allowlist (`allowedProviders`). Later turns reuse the official `send_message` / `list_agents` / `interrupt_agent` tools from `@deepseek-ai/dsh-tool-subagent-control`.
 
+## Installation (as a DSH profile bundle)
+
+This package ships as a DSH **profile bundle**: its `cordis.patch.yml`
+(`dsh.bundle.patch`) inserts the `tool-subagent-router` row into the profile
+composition automatically. Requires a profile whose bundles include
+`@deepseek-ai/dsh-base` (every shipped `web`/`headless` template does) — the
+`subagents` registry and its `spawn` backend come from that base layer.
+
+```sh
+dsh plugin --profile <name> add @xmoon76/dsh-subagent-router
+```
+
+The command installs the package into the profile and adds it to the profile's
+`dsh.profile.bundles` layer list; on the next boot its patch inserts the
+`tool-subagent-router` row with the defaults below. To override defaults, patch
+the same row id in the profile's own `cordis.patch.yml` (a patch replaces the
+row's whole `config`):
+
+```yaml
+- id: tool-subagent-router
+  config:
+    allowedProviders:
+      - deepseek-official
+```
+
+## Usage walkthrough
+
+The following flow is a practical model-facing invocation. Confirm that the profile has registered `subagent_start` and that the selected provider/model route is configured before dispatching.
+
+### Start a continuable child
+
+`subagent_start` requires all four fields. The model chooses only the LLM route; deployment configuration still owns the backend and lifecycle:
+
+```jsonc
+{
+  "description": "say hi",
+  "prompt": "Say hello briefly, then state which model you are using.",
+  "provider": "codex",
+  "model": "gpt-5.6-luna"
+}
+// continuable result: started continuable subagent <id>
+```
+
+A continuable result acknowledges inbox acceptance and returns a durable id; it does not contain the child reply. Wait for the DSH settlement notice or inspect the child transcript by id.
+
+### Continue for more turns
+
+Use the official `send_message` control tool to queue the next FIFO turn after the child has been accepted:
+
+```jsonc
+{
+  "subagent_id": "<id>",
+  "message": "What kinds of engineering tasks are you best at?"
+}
+// message queued as the next turn for subagent <id>
+```
+
+The child keeps its creation-time `provider`/`model` across later turns and cold resume. There is no mid-session route switch.
+
+### Companion controls
+
+These controls are separate from this package and must be mounted from the official `@deepseek-ai/dsh-tool-subagent-control` plugin:
+
+| Tool | Purpose |
+|---|---|
+| `send_message` | Queue the next turn for a durable child (FIFO). |
+| `list_agents` | List or recall started children. |
+| `interrupt_agent` | Interrupt a running child turn. |
+| `subagent_fork` | Create a child from completed turns with an incremental prompt. |
+
+### Best practices
+
+- Make a fresh-child `prompt` self-contained: it does not see the parent conversation. A forked child may instead receive an incremental prompt over completed turns.
+- Verify provider/model availability before dispatch. There is no model-discovery tool, and route errors may surface only when the child's first request resolves the route.
+- Treat a continuable start result as an acknowledgement, not as the child answer; use settlement notices and the transcript for the actual result.
+- Configure `allowedProviders` when deployment policy restricts routes; do not rely on prompt wording for enforcement.
+- Keep credentials, endpoints, and headers out of prompts and tool arguments. Use a unique `toolName` for each loaded instance.
+- Remember that `maxTokens` is not durable across activations.
+
 ## Why this package
 
 The official `@deepseek-ai/dsh-tool-subagent` binds one instance to one fixed child `agentOptions` (deployment-fixed provider/model). This plugin moves the LLM route choice into the model's hands while keeping every capability owned by the DSH seam: it is a thin Consumer over `ctx.subagents.startContinuable()` / `ctx.subagents.start()` and does not re-implement continuation, sessions, persistence, authority, or queues.
@@ -85,31 +164,6 @@ Append-only after the reusable request prefix.
 - **Continuation controls require the official control tool** — `send_message` / `list_agents` / `interrupt_agent` come from `@deepseek-ai/dsh-tool-subagent-control`, mounted separately.
 - **One-shot output is not streamed** — the run's final output is returned once the child settles; intermediate steps stay in the child's transcript.
 - **Output schema uses the DSH tools value-schema dialect** — the canonical one-shot `output` is `{ type: 'array', items: { type: 'json' } }`, where `'json'` is `@deepseek-ai/dsh-tools`'s Schemastery-based value type (the same dialect the official `tool-subagent` uses), not a bare JSON-Schema keyword; only DSH's tool registry consumes it.
-
-## Installation (as a DSH profile bundle)
-
-This package ships as a DSH **profile bundle**: its `cordis.patch.yml`
-(`dsh.bundle.patch`) inserts the `tool-subagent-router` row into the profile
-composition automatically. Requires a profile whose bundles include
-`@deepseek-ai/dsh-base` (every shipped `web`/`headless` template does) — the
-`subagents` registry and its `spawn` backend come from that base layer.
-
-```sh
-dsh plugin --profile <name> add @xmoon76/dsh-subagent-router
-```
-
-The command installs the package into the profile and adds it to the profile's
-`dsh.profile.bundles` layer list; on the next boot its patch inserts the
-`tool-subagent-router` row with the defaults below. To override defaults, patch
-the same row id in the profile's own `cordis.patch.yml` (a patch replaces the
-row's whole `config`):
-
-```yaml
-- id: tool-subagent-router
-  config:
-    allowedProviders:
-      - deepseek-official
-```
 
 ## Development
 

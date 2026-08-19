@@ -4,6 +4,77 @@
 
 一个面向模型的 DSH 插件,用于在**模型选定的 LLM provider 与 model** 上启动子 agent(subagent)。模型选择路由(`provider`/`model`);部署方拥有子 agent 后端(`subagentProvider`,默认 `spawn`)、生命周期模式(`executionMode`)与路由白名单(`allowedProviders`)。后续轮次复用 `@deepseek-ai/dsh-tool-subagent-control` 的官方 `send_message` / `list_agents` / `interrupt_agent` 工具。
 
+## 安装(以 DSH profile bundle 方式)
+
+本包以 DSH **profile bundle** 形式发布:其 `cordis.patch.yml`(`dsh.bundle.patch`)会在 profile 组合中自动插入 `tool-subagent-router` 行。前提是 profile 的 bundles 包含 `@deepseek-ai/dsh-base`(所有官方 `web`/`headless` 模板都满足)——`subagents` 注册表及其 `spawn` 后端来自该 base 层。
+
+```sh
+dsh plugin --profile <name> add @xmoon76/dsh-subagent-router
+```
+
+该命令把包安装进 profile,并把它加入 profile 的 `dsh.profile.bundles` 层列表;下次启动时其 patch 按下方默认配置插入 `tool-subagent-router` 行。若要覆盖默认值,在 profile 自己的 `cordis.patch.yml` 里 patch 同一行 id(patch 会替换该行整个 `config`):
+
+```yaml
+- id: tool-subagent-router
+  config:
+    allowedProviders:
+      - deepseek-official
+```
+
+## 使用指南(Usage walkthrough)
+
+下面是一个面向模型的实际调用流程。派发前请确认 profile 已注册 `subagent_start`，且所选 provider/model 路由已经配置。
+
+### 启动可继续的子 agent
+
+`subagent_start` 的四个字段全部必填。模型只选择 LLM 路由；部署配置仍拥有后端与生命周期：
+
+```jsonc
+{
+  "description": "say hi",
+  "prompt": "请简短地打个招呼，然后说明你正在使用哪个模型。",
+  "provider": "codex",
+  "model": "gpt-5.6-luna"
+}
+// continuable 结果：started continuable subagent <id>
+```
+
+continuable 结果只确认 inbox 已接受请求并返回持久 id，不包含子 agent 回复。请等待 DSH settlement notice，或按 id 查看子 agent transcript。
+
+### 多轮继续对话
+
+子 agent 被接受后，使用官方 `send_message` 控制工具排队下一轮 FIFO 消息：
+
+```jsonc
+{
+  "subagent_id": "<id>",
+  "message": "你最擅长哪些工程任务？"
+}
+// message queued as the next turn for subagent <id>
+```
+
+后续轮次及 cold resume 都保持创建时的 `provider`/`model`；不支持会话中途切换路由。
+
+### 配套控制工具
+
+以下控制工具不属于本包，必须从官方 `@deepseek-ai/dsh-tool-subagent-control` 插件单独挂载：
+
+| 工具 | 用途 |
+|---|---|
+| `send_message` | 向持久子 agent 排队下一轮(FIFO)。 |
+| `list_agents` | 列出或回忆已启动的子 agent。 |
+| `interrupt_agent` | 中断正在运行的子 agent 轮次。 |
+| `subagent_fork` | 基于已完成轮次、用增量 prompt 创建子 agent。 |
+
+### 最佳实践
+
+- 全新子 agent 的 `prompt` 要自包含：它看不到父会话；fork 子 agent 才可以使用基于已完成轮次的增量 prompt。
+- 派发前确认 provider/model 可用。没有模型发现工具，路由错误可能直到子 agent 首次解析路由时才出现。
+- 把 continuable 启动结果当作确认而非子 agent 答案；实际结果通过 settlement notice 和 transcript 获取。
+- 如果部署策略需要限制路由，用 `allowedProviders` 配置；不要依赖 prompt 文案强制执行。
+- 不要把凭证、endpoint、headers 放进 prompt 或工具参数；多实例挂载时为每个实例使用唯一的 `toolName`。
+- 记住 `maxTokens` 不会在 activation 之间持久化。
+
 ## 为什么需要这个包
 
 官方 `@deepseek-ai/dsh-tool-subagent` 把一个实例绑定到一个固定的子 agent `agentOptions`(部署固定 provider/model)。本插件把 LLM 路由选择交给模型,同时让所有能力仍由 DSH seam 拥有:它只是 `ctx.subagents.startContinuable()` / `ctx.subagents.start()` 之上的薄 Consumer,不重新实现 continuation、session、持久化、权限或队列。
@@ -85,23 +156,6 @@
 - **继续控制需要官方 control 工具** —— `send_message` / `list_agents` / `interrupt_agent` 来自 `@deepseek-ai/dsh-tool-subagent-control`,需单独挂载。
 - **one-shot 输出不流式** —— run 的最终输出在子 agent settle 后一次返回;中间步骤留在子 agent 的 transcript 中。
 - **输出 schema 使用 DSH tools 的 value-schema 方言** —— 规范 one-shot `output` 是 `{ type: 'array', items: { type: 'json' } }`,其中 `'json'` 是 `@deepseek-ai/dsh-tools` 基于 Schemastery 的 value 类型(官方 `tool-subagent` 使用的同一方言),不是裸 JSON-Schema 关键字;只有 DSH 的 tool registry 消费它。
-
-## 安装(以 DSH profile bundle 方式)
-
-本包以 DSH **profile bundle** 形式发布:其 `cordis.patch.yml`(`dsh.bundle.patch`)会在 profile 组合中自动插入 `tool-subagent-router` 行。前提是 profile 的 bundles 包含 `@deepseek-ai/dsh-base`(所有官方 `web`/`headless` 模板都满足)——`subagents` 注册表及其 `spawn` 后端来自该 base 层。
-
-```sh
-dsh plugin --profile <name> add @xmoon76/dsh-subagent-router
-```
-
-该命令把包安装进 profile,并把它加入 profile 的 `dsh.profile.bundles` 层列表;下次启动时其 patch 按下方默认配置插入 `tool-subagent-router` 行。若要覆盖默认值,在 profile 自己的 `cordis.patch.yml` 里 patch 同一行 id(patch 会替换该行整个 `config`):
-
-```yaml
-- id: tool-subagent-router
-  config:
-    allowedProviders:
-      - deepseek-official
-```
 
 ## 开发(Development)
 
