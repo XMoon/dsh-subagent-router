@@ -215,6 +215,39 @@ describe('provider lifecycle / HMR', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  it('fails loud when a late provider-added event triggers an unsupported mount, leaving no tool behind', async () => {
+    const ctx = new Context()
+    try {
+      const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+      await mountAgentLoopTestDependencies(ctx)
+      const SubagentRuntime = (await import('@deepseek-ai/dsh-subagent')).default
+      await ctx.plugin(SubagentRuntime)
+      // Tool first: the provider is absent, so the tool registers its
+      // provider-added listener and waits.
+      await ctx.plugin(tool, { executionMode: 'continuable', subagentProvider: 'late-no-continuable' })
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+
+      // A provider WITHOUT prepareContinuable arrives later: the event-driven
+      // mount must fail loud (the registration rejects), and no tool may be
+      // left registered.
+      await expect(ctx.plugin({
+        name: 'late-provider',
+        inject: ['subagents'],
+        apply(pluginCtx: Context): void {
+          pluginCtx.subagents.registerProvider({
+            name: 'late-no-continuable',
+            capabilities: { outputSchema: false, depthLimit: true, toolFilter: true, persona: true },
+            inheritsParentContext: false,
+            start: async () => { throw new Error('unused') },
+          })
+        },
+      })).rejects.toThrow(/does not support continuable children/)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 })
 
 describe('Config', () => {
