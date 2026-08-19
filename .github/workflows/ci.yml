@@ -1,0 +1,164 @@
+name: CI
+
+# Repeatable build-and-publish gates for @xmoon76/dsh-subagent-router:
+#   typecheck, lint, test, build-and-pack, tarball-smoke (Node 22/24/26),
+#   npm-audit-prod.
+# Tag pushes (v*) run the same matrix; the publish job only runs on tags
+# and `needs` EVERY gate — a failing check means no publish. Publish
+# downloads the artifact build-and-pack produced (the exact bytes the
+# Node 22/24/26 smoke verified) and pushes those bytes to npm with
+# provenance; it never rebuilds. The tag must match the package version.
+#
+# Differs from dsh-pi-tui: this is a single-package npm repo at the root
+# (no pnpm workspace, no vendored fork, no naming gate), so jobs install
+# with npm and pack the root manifest directly.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # lib/ is gitignored; typecheck needs its declarations? No —
+      # typecheck covers src/ + tests/ and resolves deps from node_modules.
+      - run: npm run typecheck
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # Tests import src/ directly, but build first so the emitted lib/
+      # (imported through the package root by peer consumers) is exercised
+      # in the same job.
+      - run: npm run build
+      - run: npm test
+
+  build-and-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # prepack cleans lib/, builds the package, typechecks, and runs the
+      # tests; postpack runs the tarball smoke test. A fresh checkout with
+      # no lib/ therefore produces a verified tarball in one command.
+      # --pack-destination puts the tarball where postpack's smoke and the
+      # artifact upload expect it (npm would otherwise leave it in the
+      # invocation's cwd — the repo root).
+      - run: npm pack --pack-destination dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh-subagent-router-tarball
+          # npm strips the `@` scope from tarball filenames, so the packed
+          # file is xmoon76-dsh-subagent-router-<version>.tgz.
+          path: dist/xmoon76-dsh-subagent-router-*.tgz
+          if-no-files-found: error
+
+  tarball-smoke:
+    needs: build-and-pack
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24, 26]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-subagent-router-tarball
+          path: tarball
+      # Smoke the EXACT artifact build-and-pack produced: structure, leaks,
+      # parse, standalone install, exports import, peer resolution.
+      - run: node scripts/tarball-smoke.mjs tarball/xmoon76-dsh-subagent-router-*.tgz
+
+  npm-audit-prod:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm audit --omit=dev
+
+  # Publish @xmoon76/dsh-subagent-router to npm — ONLY on `v*` tag pushes
+  # and ONLY after every gate above succeeded (needs). This publishes the
+  # artifact build-and-pack produced — the exact bytes the Node 22/24/26
+  # tarball smoke verified — with OIDC provenance, never a rebuild.
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [typecheck, lint, test, build-and-pack, tarball-smoke, npm-audit-prod]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # npm provenance (OIDC)
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-subagent-router-tarball
+          path: tarball
+      # The release tag must name exactly the version being published.
+      - name: Verify the tag matches the package version
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          VERSION="$(node -e "console.log(JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version)")"
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "tag $TAG does not match package version v$VERSION" >&2
+            exit 1
+          fi
+      # Publish the EXACT CI-verified bytes; never rebuild, never repack.
+      # The glob must match exactly one tarball (build-and-pack packs into
+      # a clean checkout, so only one can exist). Publish an ABSOLUTE path:
+      # npm resolves a relative tarball argument against its cwd, which is
+      # the checkout root here, but never rely on that.
+      - name: Publish the CI-verified tarball
+        run: |
+          set -euo pipefail
+          mapfile -t TARBALLS < <(ls tarball/xmoon76-dsh-subagent-router-*.tgz)
+          if [ "${#TARBALLS[@]}" -ne 1 ]; then
+            echo "expected exactly one tarball, found ${#TARBALLS[@]}" >&2
+            exit 1
+          fi
+          npm publish "$GITHUB_WORKSPACE/${TARBALLS[0]}" --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
