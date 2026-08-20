@@ -64,11 +64,42 @@ continuable 结果只确认 inbox 已接受请求并返回持久 id，不包含�
 | `send_message` | 向持久子 agent 排队下一轮(FIFO)。 |
 | `list_agents` | 列出或回忆已启动的子 agent。 |
 | `interrupt_agent` | 中断正在运行的子 agent 轮次。 |
-| `subagent_fork` | 基于已完成轮次、用增量 prompt 创建子 agent。 |
+
+官方委托工具(`subagent`、`subagent_fork`)是另一回事：它们是 `@deepseek-ai/dsh-tool-subagent` 的不同实例，绑定固定的部署路由。本 router **从不替换**它们——参见下方[官方工具共存](#官方工具共存)。
+
+### 启动动态 fork(one-shot)
+
+要让模型把**继承父会话已完成轮次**的 fork 子 agent 路由到指定 provider/model，请以不冲突的名字挂载第二个 router 实例(绑定 `fork + one-shot`；**不要**使用官方 `subagent_fork` 名字)：
+
+```yaml
+- insert:
+    - id: tool-subagent-router-fork
+      name: '@xmoon76/dsh-subagent-router'
+      config:
+        subagentProvider: fork
+        executionMode: one-shot
+        toolName: subagent_fork_route
+        maxDepth: 3
+```
+
+模型调用：
+
+```jsonc
+{
+  "description": "review prior design",
+  "prompt": "Review the design discussed above and identify correctness or maintainability risks.",
+  "provider": "openai",
+  "model": "gpt-5.6"
+}
+// one-shot 结果：子 agent 的最终输出
+```
+
+Fork prompt 语义：子 agent 已经看到父会话的**已完成轮次**，`prompt` 只需写新增任务；当前 in-flight 父轮次**不在** fork seed 中。
 
 ### 最佳实践
 
-- 全新子 agent 的 `prompt` 要自包含：它看不到父会话；fork 子 agent 才可以使用基于已完成轮次的增量 prompt。
+- 全新(`spawn`)子 agent 的 `prompt` 要自包含：它看不到父会话。
+- fork(`fork`)子 agent 的 `prompt` 只需写增量：子 agent 继承父会话已完成轮次，只写新任务即可；当前 in-flight 轮次不在 fork seed 中。
 - 派发前确认 provider/model 可用。没有模型发现工具，路由错误可能直到子 agent 首次解析路由时才出现。
 - 把 continuable 启动结果当作确认而非子 agent 答案；实际结果通过 settlement notice 和 transcript 获取。
 - 如果部署策略需要限制路由，用 `allowedProviders` 配置；不要依赖 prompt 文案强制执行。
@@ -115,6 +146,39 @@ continuable 结果只确认 inbox 已接受请求并返回持久 id，不包含�
 - continuable 子 agent 是持久对话:`send_message`(官方控制工具)投递后续 FIFO 轮次,`list_agents` 列出它,`interrupt_agent` 中断它——全部走 `ctx.subagents` 的权威路径。
 - cold resume 保持相同的 `agentProvider`/`agentModel`:持久 descriptor 保存它们,因此恢复后的 Activation 仍使用创建时的路由。
 - `provider`/`model` 在创建时固定;不存在会话中途切换模型。
+
+## 官方工具共存(Official tool coexistence)
+
+本插件**不替换**官方 `subagent` / `subagent_fork` 工具。两者在同一 composition 中同时挂载时：
+
+```text
+subagent            -> 官方(固定路由,@deepseek-ai/dsh-tool-subagent)
+subagent_fork       -> 官方(固定路由,@deepseek-ai/dsh-tool-subagent)
+send_message        -> 官方(@deepseek-ai/dsh-tool-subagent-control)
+interrupt_agent     -> 官方(@deepseek-ai/dsh-tool-subagent-control)
+list_agents         -> 官方(@deepseek-ai/dsh-tool-subagent-control)
+subagent_start      -> router(动态路由,本插件)
+subagent_fork_route -> router fork one-shot(推荐的第二实例)
+```
+
+router 从不 shadow、替换或修改官方工具定义：它只注册自己的 `toolName`,官方 schema 与行为保持原样(由共存测试套件锁定)。
+
+## 支持矩阵(Support matrix)
+
+| 后端 | 模式 | 状态 | 说明 |
+|---|---|---|---|
+| `spawn` | `continuable` | ✅ 推荐 | 全新子 agent,可 `send_message`、cold resume |
+| `fork` | `one-shot` | ✅ 推荐 | 继承父会话已完成轮次,一次执行后结束 |
+| `spawn` | `one-shot` | ⚪ 兼容 | 全新子 agent 的一次性执行 |
+| `fork` | `continuable` | ⚠️ 非推荐 | Upstream 暂未将 fork 作为正式 shipped continuable 模式 |
+
+router 是通用 provider Consumer,因此当 provider 暴露 `prepareContinuable()` 时并不硬拒绝 `fork + continuable`——但产品文档推荐 `fork + one-shot`。
+
+## 工具名冲突规则(Tool name collision rules)
+
+- 每个已加载 router 实例需要**唯一**的 `toolName`。名字已被工具注册表占用时,mount 会在注册任何东西之前 loud 失败。
+- DSH 官方 subagent/control 名字(`subagent`、`subagent_fork`、`send_message`、`interrupt_agent`、`list_agents`)被配置为 router `toolName` 时给出专用诊断。
+- 永远不要把 router 的 `toolName` 配成 `subagent` 或 `subagent_fork`;请使用 `subagent_start`(默认)或为 fork 实例使用 `subagent_fork_route` 之类的名字。
 
 ## 模型体验(Model Experience)
 

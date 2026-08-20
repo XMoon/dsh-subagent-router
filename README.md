@@ -65,18 +65,57 @@ The child keeps its creation-time `provider`/`model` across later turns and cold
 
 ### Companion controls
 
-These controls are separate from this package and must be mounted from the official `@deepseek-ai/dsh-tool-subagent-control` plugin:
+Continuation controls are separate from this package and must be mounted from
+the official `@deepseek-ai/dsh-tool-subagent-control` plugin:
 
 | Tool | Purpose |
 |---|---|
 | `send_message` | Queue the next turn for a durable child (FIFO). |
 | `list_agents` | List or recall started children. |
 | `interrupt_agent` | Interrupt a running child turn. |
-| `subagent_fork` | Create a child from completed turns with an incremental prompt. |
+
+Official delegation tools (`subagent`, `subagent_fork`) are separate: they are
+instances of `@deepseek-ai/dsh-tool-subagent` bound to one fixed deployment
+route. This router never replaces them — see [Official tool
+coexistence](#official-tool-coexistence) below.
+
+### Start a dynamic fork (one-shot)
+
+To let the model route a forked child that **inherits the parent's completed
+turns**, mount a second router instance bound to `fork + one-shot` under a
+non-conflicting name (do **not** reuse the official `subagent_fork` name):
+
+```yaml
+- insert:
+    - id: tool-subagent-router-fork
+      name: '@xmoon76/dsh-subagent-router'
+      config:
+        subagentProvider: fork
+        executionMode: one-shot
+        toolName: subagent_fork_route
+        maxDepth: 3
+```
+
+Model call:
+
+```jsonc
+{
+  "description": "review prior design",
+  "prompt": "Review the design discussed above and identify correctness or maintainability risks.",
+  "provider": "openai",
+  "model": "gpt-5.6"
+}
+// one-shot result: the child's final output
+```
+
+Fork prompt semantics: the child already sees the parent's **completed turns**,
+so the `prompt` only needs to state the new task; the current in-flight parent
+turn is **not** part of the fork seed.
 
 ### Best practices
 
-- Make a fresh-child `prompt` self-contained: it does not see the parent conversation. A forked child may instead receive an incremental prompt over completed turns.
+- Make a fresh-child (`spawn`) `prompt` self-contained: it does not see the parent conversation.
+- Make a forked-child (`fork`) `prompt` a delta only: the child inherits the parent's completed turns, so state only the new task; the current in-flight turn is not in the fork seed.
 - Verify provider/model availability before dispatch. There is no model-discovery tool, and route errors may surface only when the child's first request resolves the route.
 - Treat a continuable start result as an acknowledgement, not as the child answer; use settlement notices and the transcript for the actual result.
 - Configure `allowedProviders` when deployment policy restricts routes; do not rely on prompt wording for enforcement.
@@ -123,6 +162,50 @@ Success returns `{ kind: 'continuable', subagentId }` (durable id, resolved at i
 - A continuable child is a durable conversation: `send_message` (official control tool) delivers later FIFO turns, `list_agents` lists it, `interrupt_agent` interrupts it — all through `ctx.subagents` authority paths.
 - Cold resume keeps the same `agentProvider`/`agentModel`: the durable descriptor persists them, so a resumed Activation still uses the creation-time route.
 - `provider`/`model` are fixed at creation; there is no mid-session model switching.
+
+## Official tool coexistence
+
+This plugin **does not replace** the official `subagent` / `subagent_fork`
+tools. When both are mounted in one composition:
+
+```text
+subagent            -> official (fixed route, @deepseek-ai/dsh-tool-subagent)
+subagent_fork       -> official (fixed route, @deepseek-ai/dsh-tool-subagent)
+send_message        -> official (@deepseek-ai/dsh-tool-subagent-control)
+interrupt_agent     -> official (@deepseek-ai/dsh-tool-subagent-control)
+list_agents         -> official (@deepseek-ai/dsh-tool-subagent-control)
+subagent_start      -> router (dynamic route, this plugin)
+subagent_fork_route -> router fork one-shot (recommended second instance)
+```
+
+The router never shadows, replaces, or mutates official tool definitions: it
+registers only its own `toolName` and leaves every official schema and behavior
+intact (locked by the coexistence test suite).
+
+## Support matrix
+
+| Backend | Mode | Status | Meaning |
+|---|---|---|---|
+| `spawn` | `continuable` | ✅ Recommended | Fresh child, `send_message`-continuable, cold-resumable |
+| `fork` | `one-shot` | ✅ Recommended | Inherits parent completed turns, one execution then ends |
+| `spawn` | `one-shot` | ⚪ Compatible | One-shot execution of a fresh child |
+| `fork` | `continuable` | ⚠️ Not recommended | Upstream has not shipped fork as a formal continuable mode |
+
+The router is a generic provider Consumer, so `fork + continuable` is not hard
+rejected when a provider exposes `prepareContinuable()` — but the product
+documentation recommends `fork + one-shot`.
+
+## Tool name collision rules
+
+- Each loaded router instance needs a **unique** `toolName`. A name already
+  registered in the tool registry fails the mount loud, before anything is
+  registered.
+- DSH official subagent/control names (`subagent`, `subagent_fork`,
+  `send_message`, `interrupt_agent`, `list_agents`) get a dedicated diagnostic
+  when configured as a router `toolName`.
+- Never configure the router's `toolName` as `subagent` or `subagent_fork`;
+  use names like `subagent_start` (default) or `subagent_fork_route` for the
+  fork instance.
 
 ## Model Experience
 
