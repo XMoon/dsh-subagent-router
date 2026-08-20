@@ -20,6 +20,8 @@ const PATCH_PATH = resolve(ROOT, 'cordis.patch.yml')
 interface PackageManifest {
   name?: string
   dependencies?: Record<string, string>
+  files?: string[]
+  dsh?: { bundle?: { patch?: string } }
 }
 
 function readManifest(): PackageManifest {
@@ -93,5 +95,55 @@ describe('cordis.patch.yml bundle contract', () => {
     expect(names.has('@deepseek-ai/dsh-subagent-spawn-in-process')).toBe(false)
     expect(names.has('@deepseek-ai/dsh-subagent-fork-in-process')).toBe(false)
     expect(names.has('@deepseek-ai/dsh-tool-subagent-control')).toBe(false)
+  })
+
+  it('never touches or modifies official row ids', () => {
+    // The bundle is a pure overlay: it must not patch, replace, or rename any
+    // row id owned by the official base/tool layers.
+    const patch = parsePatch()
+    const targetedIds = patch
+      .filter(entry => isRecord(entry) && typeof entry.id === 'string')
+      .map(entry => (entry as { id: string }).id)
+    expect(targetedIds).toEqual([])
+    // Every patch entry is a pure insert (no row replacement).
+    for (const entry of patch) {
+      expect(isRecord(entry)).toBe(true)
+      const record = entry as { id?: unknown; insert?: unknown }
+      expect(record.id).toBeUndefined()
+      expect(record.insert).toBeDefined()
+    }
+
+    // Official row ids the dsh-base/tool layers own in a real profile: the
+    // bundle must never insert a row under one of them (which would duplicate
+    // or shadow the official row).
+    const officialRowIds = new Set([
+      'tool-subagent',
+      'tool-subagent-fork',
+      'tool-subagent-control',
+      'tool-subagent-list-agents',
+      'subagent-runtime',
+      'subagent-spawn',
+      'subagent-fork',
+    ])
+    const insertedIds = patch.flatMap(entry => {
+      const record = entry as { insert?: unknown[] }
+      return Array.isArray(record.insert)
+        ? record.insert.filter(isRecord).map(row => row.id).filter((id): id is string => typeof id === 'string')
+        : []
+    })
+    for (const id of insertedIds) {
+      expect(officialRowIds.has(id), `bundle must not insert a row under official id "${id}"`).toBe(false)
+    }
+  })
+
+  it('lists cordis.patch.yml in the package files so the tarball carries it', () => {
+    const manifest = readManifest()
+    const files = manifest.files ?? []
+    expect(files).toContain('cordis.patch.yml')
+  })
+
+  it('keeps the dsh bundle patch pointer intact', () => {
+    const manifest = readManifest()
+    expect(manifest.dsh).toMatchObject({ bundle: { patch: './cordis.patch.yml' } })
   })
 })
