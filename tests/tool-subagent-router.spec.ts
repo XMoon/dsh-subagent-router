@@ -744,3 +744,165 @@ describe('allowedProviders policy', () => {
     }
   })
 })
+
+describe('toolName collision defense', () => {
+  it('fails loud at mount when the tool name is already registered, leaving the existing tool untouched', async () => {
+    const ctx = new Context()
+    try {
+      const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+      await mountAgentLoopTestDependencies(ctx)
+      const SubagentRuntime = (await import('@deepseek-ai/dsh-subagent')).default
+      await ctx.plugin(SubagentRuntime)
+      const SubagentSpawn = await import('@deepseek-ai/dsh-subagent-spawn-in-process')
+      await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
+
+      // Another plugin already owns the target name.
+      ctx.tools.register({
+        name: 'occupied',
+        description: 'someone else',
+        parameters: {},
+        output: {
+          schema: { type: 'string' },
+          render: (_args, value) => [{ type: 'text', text: String(value) }],
+        },
+        execute: async () => 'other',
+      })
+
+      await expect(ctx.plugin(tool, {
+        executionMode: 'continuable',
+        subagentProvider: 'spawn',
+        toolName: 'occupied',
+      })).rejects.toThrow(/already registered/)
+      // The existing tool survives untouched.
+      expect(ctx.tools.schemas().filter(s => s.name === 'occupied')).toHaveLength(1)
+      expect(ctx.tools.schemas().some(s => s.name === 'occupied')).toBe(true)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('gives DSH official subagent/control names a dedicated diagnostic', async () => {
+    const ctx = new Context()
+    try {
+      const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+      await mountAgentLoopTestDependencies(ctx)
+      const SubagentRuntime = (await import('@deepseek-ai/dsh-subagent')).default
+      await ctx.plugin(SubagentRuntime)
+      const SubagentSpawn = await import('@deepseek-ai/dsh-subagent-spawn-in-process')
+      await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
+
+      for (const official of ['subagent', 'subagent_fork', 'send_message', 'interrupt_agent', 'list_agents']) {
+        // Occupy the official name with a placeholder, as a deployment with
+        // the official tool would; the router must then fail loud with the
+        // dedicated diagnostic.
+        ctx.tools.register({
+          name: official,
+          description: 'official placeholder',
+          parameters: {},
+          output: {
+            schema: { type: 'string' },
+            render: (_args, value) => [{ type: 'text', text: String(value) }],
+          },
+          execute: async () => 'official',
+        })
+        await expect(ctx.plugin(tool, {
+          executionMode: 'continuable',
+          subagentProvider: 'spawn',
+          toolName: official,
+        })).rejects.toThrow(/conflicts with a DSH built-in subagent\/control tool/)
+        // The placeholder survives untouched (no shadowing, no replacement).
+        expect(ctx.tools.schemas().filter(s => s.name === official)).toHaveLength(1)
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('fails loud on the late-provider path when another tool took the target name (router waits, then collides)', async () => {
+    const ctx = new Context()
+    try {
+      const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+      await mountAgentLoopTestDependencies(ctx)
+      const SubagentRuntime = (await import('@deepseek-ai/dsh-subagent')).default
+      await ctx.plugin(SubagentRuntime)
+      // Router first: provider absent, so the router waits.
+      await ctx.plugin(tool, {
+        executionMode: 'continuable',
+        subagentProvider: 'late-collision-spawn',
+        toolName: 'late_target',
+      })
+      expect(ctx.tools.schemas().some(s => s.name === 'late_target')).toBe(false)
+
+      // Another plugin takes the target name while the router waits.
+      ctx.tools.register({
+        name: 'late_target',
+        description: 'occupier',
+        parameters: {},
+        output: {
+          schema: { type: 'string' },
+          render: (_args, value) => [{ type: 'text', text: String(value) }],
+        },
+        execute: async () => 'occupied',
+      })
+      expect(ctx.tools.schemas().some(s => s.name === 'late_target')).toBe(true)
+
+      // The provider appears: the event-driven mount must fail loud and leave
+      // the existing tool untouched.
+      const SubagentSpawn = await import('@deepseek-ai/dsh-subagent-spawn-in-process')
+      await expect(ctx.plugin(SubagentSpawn, { providerName: 'late-collision-spawn' }))
+        .rejects.toThrow(/already registered/)
+      expect(ctx.tools.schemas().filter(s => s.name === 'late_target')).toHaveLength(1)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('fails loud on the late-provider path when the target name is a DSH official name', async () => {
+    const ctx = new Context()
+    try {
+      const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+      await mountAgentLoopTestDependencies(ctx)
+      const SubagentRuntime = (await import('@deepseek-ai/dsh-subagent')).default
+      await ctx.plugin(SubagentRuntime)
+      // Router first, waiting for the provider, with an official target name.
+      await ctx.plugin(tool, {
+        executionMode: 'continuable',
+        subagentProvider: 'late-official-spawn',
+        toolName: 'subagent',
+      })
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent')).toBe(false)
+
+      // While the router waits, the official `subagent` tool is mounted by
+      // the deployment — the real collision scenario.
+      ctx.tools.register({
+        name: 'subagent',
+        description: 'official placeholder',
+        parameters: {},
+        output: {
+          schema: { type: 'string' },
+          render: (_args, value) => [{ type: 'text', text: String(value) }],
+        },
+        execute: async () => 'official',
+      })
+
+      const SubagentSpawn = await import('@deepseek-ai/dsh-subagent-spawn-in-process')
+      await expect(ctx.plugin(SubagentSpawn, { providerName: 'late-official-spawn' }))
+        .rejects.toThrow(/conflicts with a DSH built-in subagent\/control tool/)
+      // The official placeholder survives untouched.
+      expect(ctx.tools.schemas().filter(s => s.name === 'subagent')).toHaveLength(1)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('exposes the official-name set for deployments and tests', () => {
+    expect([...tool.OFFICIAL_SUBAGENT_TOOL_NAMES].sort()).toEqual([
+      'interrupt_agent',
+      'list_agents',
+      'send_message',
+      'subagent',
+      'subagent_fork',
+    ])
+  })
+})

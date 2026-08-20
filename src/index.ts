@@ -31,6 +31,21 @@ export const name = 'tool-subagent-router'
 export const inject = ['tools', 'subagents']
 
 /**
+ * DSH official subagent/control tool names this plugin must never shadow.
+ * A router instance configured with one of these fails loud at mount time
+ * with a dedicated diagnostic (see {@link assertToolNameAvailable}), because
+ * the official tools are deployment-owned and the registry would otherwise
+ * reject the duplicate registration with a less helpful error.
+ */
+export const OFFICIAL_SUBAGENT_TOOL_NAMES = new Set([
+  'subagent',
+  'subagent_fork',
+  'send_message',
+  'interrupt_agent',
+  'list_agents',
+])
+
+/**
  * Which child lifecycle this plugin instance establishes. Never exposed to the
  * model: the model selects only the LLM route (provider/model).
  */
@@ -101,6 +116,28 @@ function assertProviderAllowed(provider: string, allowedProviders: string[] | un
   if (allowedProviders !== undefined && !allowedProviders.includes(provider)) {
     throw new Error(`LLM provider "${provider}" is not allowed for this delegation tool`)
   }
+}
+
+/**
+ * Reject a tool name the registry already serves, before the router registers
+ * anything. Checked at the real provider-mount boundary (not only in
+ * `apply()`), because the router supports late provider registration: the
+ * true collision moment can be `subagent/provider-added`. The check never
+ * shadows an existing tool — the registry itself would fail the duplicate,
+ * but a dedicated diagnostic at this boundary gives the deployment a clear
+ * fix. DSH official subagent/control names get their own message.
+ */
+function assertToolNameAvailable(toolName: string, existing: unknown): void {
+  if (existing === undefined) return
+  if (OFFICIAL_SUBAGENT_TOOL_NAMES.has(toolName)) {
+    throw new Error(
+      `tool-subagent-router: tool name "${toolName}" conflicts with a DSH built-in subagent/control tool — `
+      + 'choose a unique toolName',
+    )
+  }
+  throw new Error(
+    `tool-subagent-router: tool name "${toolName}" is already registered — choose a unique toolName`,
+  )
 }
 
 /** A non-`completed` stop reason means the child did not finish cleanly. */
@@ -255,6 +292,10 @@ export function apply(ctx: Context, config: Config): void {
   let disposeTool: (() => void) | undefined
 
   const mount = (provider: SubagentProvider): void => {
+    // Fail fast before registering anything: the registry would reject a
+    // duplicate name, but a dedicated diagnostic here also covers the
+    // late-provider path (provider added after another tool took the name).
+    assertToolNameAvailable(resolved.toolName, ctx.tools.get(resolved.toolName))
     if (typeof resolved.maxDepth === 'number' && !provider.capabilities.depthLimit) {
       throw new Error(
         `tool-subagent-router: provider "${provider.name}" cannot enforce maxDepth (no depthLimit capability) — `
