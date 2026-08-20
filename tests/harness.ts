@@ -22,6 +22,9 @@ import type { SubagentResult } from '@deepseek-ai/dsh-subagent'
 import * as SubagentFork from '@deepseek-ai/dsh-subagent-fork-in-process'
 import * as SubagentSpawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import * as control from '@deepseek-ai/dsh-tool-subagent-control'
+import * as listAgents from '@deepseek-ai/dsh-tool-subagent-control/list-agents'
+import * as officialToolSubagent from '@deepseek-ai/dsh-tool-subagent'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 
 /** Scripted text-only model response. */
 export function textResponse(text: string): StreamChunk[] {
@@ -80,6 +83,17 @@ export interface HarnessOptions {
   withControl?: boolean
   /** Whether to mount the fork provider under its default name. */
   withFork?: boolean
+  /**
+   * Official `@deepseek-ai/dsh-tool-subagent` instances, mounted before the
+   * router so coexistence tests exercise the real registry collision surface.
+   * Each entry names the delegation tool and its fixed child route.
+   */
+  officialTools?: {
+    toolName: string
+    provider: 'spawn' | 'fork'
+    backgroundMode?: 'one-shot' | 'continuable'
+    agentOptions?: { provider: string; model: string }
+  }[]
 }
 
 /** One booted harness: context, parent agent, adapter, and persistence root. */
@@ -104,10 +118,12 @@ export function cleanupRoots(): void {
 /**
  * Boot the real continuation stack: agent-loop prerequisites, JSONL
  * persistence, agent loop, subagent runtime, spawn (and optionally fork)
- * providers, and optionally the official control tools. Registers the
- * scripted adapter under the `mock` route and creates one stand-in parent
- * agent whose turns are rejected so its settlement wake never consumes model
- * script entries.
+ * providers, the session-projection registry, and optionally the official
+ * continuation control tools (`send_message` / `interrupt_agent` /
+ * `list_agents`) and official delegation tools (`subagent` / `subagent_fork`).
+ * Registers the scripted adapter under the `mock` route and creates one
+ * stand-in parent agent whose turns are rejected so its settlement wake never
+ * consumes model script entries.
  */
 export async function bootHarness(options: HarnessOptions = {}): Promise<Harness> {
   const ctx = new Context()
@@ -119,7 +135,24 @@ export async function bootHarness(options: HarnessOptions = {}): Promise<Harness
   await ctx.plugin(SubagentRuntime)
   await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
   if (options.withFork !== false) await ctx.plugin(SubagentFork, { providerName: 'fork' })
+  // The session-projection registry backs the official `list_agents` control
+  // tool's durable enumeration (dsh-subagent registers its projection units
+  // when the registry appears).
+  await ctx.plugin(SessionProjectionRegistry)
   if (options.withControl !== false) await ctx.plugin(control)
+  if (options.withControl !== false) await ctx.plugin(listAgents)
+  for (const official of options.officialTools ?? []) {
+    // Official default `enableRunInBackground: true` stays intact: the
+    // `subagent`/`subagent_fork` tools then run in the background by default
+    // (continuable id / one-shot job), matching a real deployment. Tests that
+    // want a foreground official call pass `run_in_background: false`.
+    await ctx.plugin(officialToolSubagent, {
+      provider: official.provider,
+      toolName: official.toolName,
+      backgroundMode: official.backgroundMode ?? 'one-shot',
+      ...official.agentOptions !== undefined ? { agentOptions: official.agentOptions } : {},
+    })
+  }
   const adapter = new MockAdapter(options.script ?? [])
   ctx.llm.registerAdapter(['mock'], adapter)
   const parent = ctx.agentLoop.create(SessionId('parent'), { provider: 'mock', model: 'mock' })
