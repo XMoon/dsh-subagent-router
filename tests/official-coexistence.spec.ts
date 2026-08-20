@@ -6,7 +6,7 @@
  * `@deepseek-ai/dsh-tool-subagent-control`), and the router in one context,
  * and locks the coexistence contract from the plan (P0):
  *
- * - every official tool stays registered beside `subagent_start`, each exactly
+ * - every official tool stays registered beside `subagent_route`, each exactly
  *   once (no replacement, no duplicate registration);
  * - official schemas are unchanged before and after the router loads (the
  *   router never shadows, replaces, or mutates them);
@@ -86,10 +86,10 @@ describe('official tool coexistence', () => {
       for (const official of OFFICIAL_NAMES) {
         expect(names.filter(name => name === official)).toHaveLength(1)
       }
-      expect(names.filter(name => name === 'subagent_start')).toHaveLength(1)
+      expect(names.filter(name => name === 'subagent_route')).toHaveLength(1)
       // No tool from the router shadows an official name.
       const routerOnly = h.ctx.tools.schemas().filter(s => !OFFICIAL_NAMES.includes(s.name as (typeof OFFICIAL_NAMES)[number]))
-      expect(routerOnly.map(s => s.name).sort()).toEqual(['subagent_start'])
+      expect(routerOnly.map(s => s.name).sort()).toEqual(['subagent_route'])
     } finally {
       await h.ctx.fiber.dispose()
     }
@@ -104,7 +104,7 @@ describe('official tool coexistence', () => {
         expect(schemaOf(h, name)).toEqual(before.get(name))
       }
       // The router added exactly one tool to the registry.
-      expect(h.ctx.tools.schemas().filter(s => s.name === 'subagent_start')).toHaveLength(1)
+      expect(h.ctx.tools.schemas().filter(s => s.name === 'subagent_route')).toHaveLength(1)
     } finally {
       await h.ctx.fiber.dispose()
     }
@@ -157,7 +157,7 @@ describe('official tool coexistence', () => {
     const h = await bootHarness({ officialTools: OFFICIAL_TOOLS })
     try {
       await h.ctx.plugin(tool, { executionMode: 'continuable', subagentProvider: 'spawn' })
-      const router = h.ctx.tools.schemas().find(s => s.name === 'subagent_start')
+      const router = h.ctx.tools.schemas().find(s => s.name === 'subagent_route')
       expect(router).toBeDefined()
       // The router schema exposes exactly description/prompt/provider/model.
       const props = (router!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
@@ -179,7 +179,7 @@ describe('official tool coexistence', () => {
     try {
       // Router instance 1: spawn + continuable (the bundle default).
       await h.ctx.plugin(tool, { executionMode: 'continuable', subagentProvider: 'spawn' })
-      const spawn = await callTool(h, 'subagent_start', {
+      const spawn = await callTool(h, 'subagent_route', {
         description: 'router spawn',
         prompt: 'go',
         provider: 'mock',

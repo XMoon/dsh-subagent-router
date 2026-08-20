@@ -7,20 +7,21 @@ A model-facing DSH plugin that starts a **subagent on a model-selected LLM provi
 ## Installation (as a DSH profile bundle)
 
 This package ships as a DSH **profile bundle**: its `cordis.patch.yml`
-(`dsh.bundle.patch`) inserts the `tool-subagent-router` row into the profile
-composition automatically. Requires a profile whose bundles include
-`@deepseek-ai/dsh-base` (every shipped `web`/`headless` template does) — the
-`subagents` registry and its `spawn` backend come from that base layer.
+(`dsh.bundle.patch`) inserts TWO router rows into the profile composition
+automatically — `tool-subagent-router` (spawn + continuable, `subagent_route`)
+and `tool-subagent-router-fork` (fork + one-shot, `subagent_fork_route`).
+Requires a profile whose bundles include `@deepseek-ai/dsh-base` (every
+shipped `web`/`headless` template does) — the `subagents` registry and its
+`spawn`/`fork` backends come from that base layer.
 
 ```sh
 dsh plugin --profile <name> add @xmoon76/dsh-subagent-router
 ```
 
 The command installs the package into the profile and adds it to the profile's
-`dsh.profile.bundles` layer list; on the next boot its patch inserts the
-`tool-subagent-router` row with the defaults below. To override defaults, patch
-the same row id in the profile's own `cordis.patch.yml` (a patch replaces the
-row's whole `config`):
+`dsh.profile.bundles` layer list; on the next boot its patch inserts both rows
+with the defaults below. To override defaults, patch the same row ids in the
+profile's own `cordis.patch.yml` (a patch replaces the row's whole `config`):
 
 ```yaml
 - id: tool-subagent-router
@@ -31,11 +32,11 @@ row's whole `config`):
 
 ## Usage walkthrough
 
-The following flow is a practical model-facing invocation. Confirm that the profile has registered `subagent_start` and that the selected provider/model route is configured before dispatching.
+The following flow is a practical model-facing invocation. Confirm that the profile has registered the router tools (`subagent_route` / `subagent_fork_route`) and that the selected provider/model route is configured before dispatching.
 
 ### Start a continuable child
 
-`subagent_start` requires all four fields. The model chooses only the LLM route; deployment configuration still owns the backend and lifecycle:
+`subagent_route` requires all four fields. The model chooses only the LLM route; deployment configuration still owns the backend and lifecycle:
 
 ```jsonc
 {
@@ -81,19 +82,19 @@ coexistence](#official-tool-coexistence) below.
 
 ### Start a dynamic fork (one-shot)
 
-To let the model route a forked child that **inherits the parent's completed
-turns**, mount a second router instance bound to `fork + one-shot` under a
-non-conflicting name (do **not** reuse the official `subagent_fork` name):
+`subagent_fork_route` is mounted by the bundle by default (fork + one-shot),
+so a forked child that **inherits the parent's completed turns** is available
+out of the box. The instance uses a non-conflicting name (never the official
+`subagent_fork`):
 
 ```yaml
-- insert:
-    - id: tool-subagent-router-fork
-      name: '@xmoon76/dsh-subagent-router'
-      config:
-        subagentProvider: fork
-        executionMode: one-shot
-        toolName: subagent_fork_route
-        maxDepth: 3
+# what the bundle inserts (defaults; override by row id in your profile)
+- id: tool-subagent-router-fork
+  config:
+    subagentProvider: fork
+    executionMode: one-shot
+    toolName: subagent_fork_route
+    maxDepth: 3
 ```
 
 Model call:
@@ -128,7 +129,7 @@ The official `@deepseek-ai/dsh-tool-subagent` binds one instance to one fixed ch
 
 ## Contract
 
-The model-facing tool `subagent_start` takes:
+The model-facing tools `subagent_route` / `subagent_fork_route` take the same four parameters:
 
 | Parameter | Required | Meaning |
 |---|---|---|
@@ -145,7 +146,7 @@ Success returns `{ kind: 'continuable', subagentId }` (durable id, resolved at i
 |---|---|---|
 | `subagentProvider` | `spawn` | `ctx.subagents` provider name. Continuable mode requires `prepareContinuable`; one-shot mode requires a start-capable provider (fork is the supported one-shot backend). |
 | `executionMode` | `continuable` | `continuable` calls `startContinuable()` and returns a durable subagent id; `one-shot` calls `start()` and returns the run's final output. Never model-selectable. |
-| `toolName` | `subagent_start` | Model-facing tool name; distinct per loaded instance. |
+| `toolName` | `subagent_route` | Model-facing tool name; distinct per loaded instance. |
 | `maxDepth` | `3` | Absolute delegation-depth cap, or `'provider-managed'` for no cap. |
 | `persona` | — | Per-child persona shadowing `deployment:persona`. |
 | `toolFilter` | — | Per-child global-tool restriction; requires the `toolFilter` capability. |
@@ -166,20 +167,33 @@ Success returns `{ kind: 'continuable', subagentId }` (durable id, resolved at i
 ## Official tool coexistence
 
 This plugin **does not replace** the official `subagent` / `subagent_fork`
-tools. When both are mounted in one composition:
+tools. The bundle mounts BOTH router instances by default, and when the
+official tools are present the final tool set is:
 
 ```text
-subagent            -> official (fixed route, @deepseek-ai/dsh-tool-subagent)
-subagent_fork       -> official (fixed route, @deepseek-ai/dsh-tool-subagent)
+subagent            -> official fresh child,  fixed route,   continuable
+subagent_route      -> router  fresh child,  dynamic route, continuable
+subagent_fork       -> official inherited context, fixed route,   one-shot
+subagent_fork_route -> router  inherited context, dynamic route, one-shot
 send_message        -> official (@deepseek-ai/dsh-tool-subagent-control)
 interrupt_agent     -> official (@deepseek-ai/dsh-tool-subagent-control)
 list_agents         -> official (@deepseek-ai/dsh-tool-subagent-control)
-subagent_start      -> router (dynamic route, this plugin)
-subagent_fork_route -> router fork one-shot (recommended second instance)
 ```
 
+The two router tools differ from their official counterparts ONLY in the
+child route: the official instances use a deployment-fixed provider/model,
+while the router lets the model select `provider`/`model` on every call.
+Everything else is identical:
+
+| Tool | Child | Route | Lifecycle |
+|---|---|---|---|
+| `subagent` | fresh | fixed | continuable (`send_message`) |
+| `subagent_route` | fresh | **dynamic** | continuable (`send_message`) |
+| `subagent_fork` | inherits completed turns | fixed | one-shot |
+| `subagent_fork_route` | inherits completed turns | **dynamic** | one-shot |
+
 The router never shadows, replaces, or mutates official tool definitions: it
-registers only its own `toolName` and leaves every official schema and behavior
+registers only its own tool names and leaves every official schema and behavior
 intact (locked by the coexistence test suite).
 
 ## Support matrix
@@ -203,9 +217,10 @@ documentation recommends `fork + one-shot`.
 - DSH official subagent/control names (`subagent`, `subagent_fork`,
   `send_message`, `interrupt_agent`, `list_agents`) get a dedicated diagnostic
   when configured as a router `toolName`.
-- Never configure the router's `toolName` as `subagent` or `subagent_fork`;
-  use names like `subagent_start` (default) or `subagent_fork_route` for the
-  fork instance.
+- Never configure the router's `toolName` as `subagent` or `subagent_fork`.
+  The shipped bundle uses `subagent_route` (spawn + continuable) and
+  `subagent_fork_route` (fork + one-shot); further instances must pick their
+  own unique names.
 
 ## Model Experience
 
@@ -213,7 +228,7 @@ documentation recommends `fork + one-shot`.
 
 #### What the model sees
 
-The registered `subagent_start` schema: `description`, `prompt`, `provider`, `model`, all required. The `description`/`prompt` wording follows the backend provider's `inheritsParentContext`: a fresh child is told to provide a complete standalone prompt; a forked child is told it already sees completed turns. No `api_key`, `base_url`, `max_tokens`, `run_in_background`, or backend/mode parameters exist.
+The registered router schemas (`subagent_route` / `subagent_fork_route`): `description`, `prompt`, `provider`, `model`, all required. The `description`/`prompt` wording follows the backend provider's `inheritsParentContext`: a fresh child is told to provide a complete standalone prompt; a forked child is told it already sees completed turns. No `api_key`, `base_url`, `max_tokens`, `run_in_background`, or backend/mode parameters exist.
 
 #### Token effect
 
@@ -241,7 +256,7 @@ Append-only after the reusable request prefix.
 
 - **No mid-session model switching** — `provider`/`model` are fixed at creation; the durable descriptor persists them, so a resumed Activation still uses the creation-time route.
 - **No model discovery tool** — the model must already know the configured provider/model ids; a read-only discovery tool is deferred.
-- **No synchronous collection of a continuable child result** — `subagent_start` resolves at inbox acceptance; the child's settlement arrives via the DSH notice mechanism, and its transcript by id is the detailed source.
+- **No synchronous collection of a continuable child result** — `subagent_route` resolves at inbox acceptance; the child's settlement arrives via the DSH notice mechanism, and its transcript by id is the detailed source.
 - **`maxTokens` is not durable** — per-activation budgets are not persisted in the DSH continuable descriptor, so the tool does not expose them.
 - **Only configured LLM adapters/routes can be used** — the child route must resolve at request time; `provider`/`model` validity may fail only when the child's route is resolved (no `listModels()` hard whitelist by design).
 - **Continuation controls require the official control tool** — `send_message` / `list_agents` / `interrupt_agent` come from `@deepseek-ai/dsh-tool-subagent-control`, mounted separately.

@@ -172,7 +172,7 @@ router：
   config:
     subagentProvider: spawn
     executionMode: continuable
-    toolName: subagent_start
+    toolName: subagent_route
 ```
 
 ## 4.2 必须断言工具集合
@@ -182,7 +182,7 @@ router：
 ```text
 subagent
 subagent_fork
-subagent_start
+subagent_route
 send_message
 interrupt_agent
 list_agents
@@ -496,21 +496,34 @@ existing tool remains untouched
 
 # 10. P1 — Fork 动态路由的正式用户入口
 
-当前 bundle 默认：
+> **2026-08-20 产品决策（用户确认）**：默认产品形态调整为 bundle 同时挂载
+> 两个 router 实例，替代原先"只插一个 + README 第二实例方案"的最小默认：
+> `subagent_route`（spawn + continuable，原 `subagent_start` 改名统一路由
+> 命名）与 `subagent_fork_route`（fork + one-shot）。两个实例保持相同
+> model-facing 参数（description / prompt / provider / model），工具描述
+> 主动区分官方工具（官方 = 部署固定 route；router = 每次调用动态选择
+> provider/model）。原"避免扩大 tool catalog"的考虑让位于产品完整性。
+
+当前 bundle 默认（实现后）：
 
 ```yaml
 subagentProvider: spawn
 executionMode: continuable
-toolName: subagent_start
+toolName: subagent_route
 ```
 
-这是合理的最小默认。
+以及：
 
-不建议默认 bundle 同时自动插两个 router tool，避免无意扩大每个 agent 的 tool catalog。
+```yaml
+subagentProvider: fork
+executionMode: one-shot
+toolName: subagent_fork_route
+```
 
-但是 README 必须给出正式的第二实例方案。
+（原 `subagent_start` 名字退役；已安装用户需把 profile 覆盖里的
+`toolName` 改为 `subagent_route`。）
 
-推荐：
+推荐（bundle 已默认提供，无需用户插入）：
 
 ```yaml
 - insert:
@@ -534,14 +547,16 @@ toolName: subagent_fork
 推荐最终用户看到：
 
 ```text
-subagent_start       -> router spawn continuable
-subagent_fork_route  -> router fork one-shot
+subagent_route      -> router spawn continuable
+subagent_fork_route -> router fork one-shot
 
-subagent             -> 官方
-subagent_fork        -> 官方
+subagent            -> 官方
+subagent_fork       -> 官方
 ```
 
 这样最清晰。
+
+> 2026-08-20 补充：`subagent_start` 改名 `subagent_route`，见上文产品决策。
 
 ---
 
@@ -576,7 +591,7 @@ profile/user overlay
   config:
     subagentProvider: spawn
     executionMode: continuable
-    toolName: subagent_start
+    toolName: subagent_route
     maxDepth: 3
     allowedProviders:
       - deepseek-official
@@ -584,9 +599,11 @@ profile/user overlay
 
 验证最终 config 生效。
 
-## 11.2 新增第二 router instance
+## 11.2 第二 router instance(bundle 默认,2026-08-20 起不再需要 profile insert)
 
-通过 profile patch insert：
+> 2026-08-20 产品决策后,`tool-subagent-router-fork`(fork + one-shot,
+> `subagent_fork_route`)已由 bundle 默认插入;profile 只需在需要覆盖时
+> patch 该 row id。原"通过 profile patch insert"的示例保留如下供参考:
 
 ```yaml
 - insert:
@@ -602,7 +619,7 @@ profile/user overlay
 最终 schemas 必须同时存在：
 
 ```text
-subagent_start
+subagent_route
 subagent_fork_route
 ```
 
@@ -640,7 +657,7 @@ minimal/restricted agent scope
 如果 DSH 的：
 
 ```ts
-agent.ctx.tools.restrict({ deny: ['subagent_start'] })
+agent.ctx.tools.restrict({ deny: ['subagent_route'] })
 ```
 
 能够可靠限制 global router，则 README 给出这种官方能力控制方式。
@@ -712,7 +729,7 @@ README.md / README.zh.md / README.i18n.yaml 必须同步修改。
 并说明默认名字：
 
 ```text
-router: subagent_start
+router: subagent_route
 official: subagent / subagent_fork
 ```
 

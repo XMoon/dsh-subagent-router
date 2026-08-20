@@ -67,8 +67,9 @@ export interface Config {
    */
   executionMode?: ExecutionMode
   /**
-   * Model-facing tool name (default `subagent_start`). Each loaded instance
-   * must use a distinct name.
+   * Model-facing tool name (default `subagent_route`). Each loaded instance
+   * must use a distinct name; never use the official `subagent` /
+   * `subagent_fork` / control names (mount fails loud).
    */
   toolName?: string
   /**
@@ -97,7 +98,7 @@ export interface Config {
 export const Config: z<Config> = z.object({
   subagentProvider: z.string().default('spawn'),
   executionMode: z.union(['continuable', 'one-shot'] as const).default('continuable'),
-  toolName: z.string().default('subagent_start'),
+  toolName: z.string().default('subagent_route'),
   maxDepth: z.union([
     z.natural().max(Number.MAX_SAFE_INTEGER),
     z.const('provider-managed' as const),
@@ -181,9 +182,15 @@ function outputValueText(values: JsonValue[]): string {
  * Model-facing wording from the provider's conversation-history descriptor
  * ({@link SubagentProvider.inheritsParentContext}). A fresh child needs a
  * standalone prompt; a forked child already sees the conversation's completed
- * turns.
+ * turns. Every description also contrasts this router tool with the official
+ * `subagent`/`subagent_fork` tools: the official instances bind one fixed
+ * deployment route, while this tool lets the model select the child's
+ * provider/model on every call.
  */
 function providerWording(inheritsConversation: boolean): { description: string; promptDescription: string } {
+  const routeContrast =
+    ' Unlike the official `subagent_fork` tool, which uses a deployment-fixed child model route, '
+    + 'this tool lets you select the child provider/model with every call.'
   if (inheritsConversation) {
     return {
       description:
@@ -191,7 +198,8 @@ function providerWording(inheritsConversation: boolean): { description: string; 
         + 'completed turns so far (it does not see the current in-flight turn). Use this when the subtask '
         + 'builds on this conversation\'s context — a follow-up analysis, '
         + 'a review, a continuation — without consuming this conversation\'s context for the work itself. '
-        + 'You receive its result, not its intermediate steps.',
+        + 'You receive its result, not its intermediate steps.'
+        + routeContrast,
       promptDescription:
         'The task for the subagent. It already sees this conversation\'s completed turns, so build on them '
         + 'freely and state only what is new.',
@@ -203,7 +211,8 @@ function providerWording(inheritsConversation: boolean): { description: string; 
       + 'to offload focused, independent work — research, a scoped '
       + 'implementation, an analysis — so it does not consume this conversation\'s context. The subagent '
       + 'returns its result, not its intermediate steps. Give it a '
-      + 'complete, standalone prompt: it does not see this conversation.',
+      + 'complete, standalone prompt: it does not see this conversation.'
+      + routeContrast.replace('`subagent_fork`', '`subagent`'),
     promptDescription:
       'The complete, self-contained task for the subagent. It does not share this '
       + 'conversation\'s context, so include everything it needs.',
@@ -272,7 +281,7 @@ function resolveConfig(config: Config): ResolvedConfig {
   return {
     subagentProvider: config.subagentProvider ?? 'spawn',
     executionMode: config.executionMode ?? 'continuable',
-    toolName: config.toolName ?? 'subagent_start',
+    toolName: config.toolName ?? 'subagent_route',
     ...config.maxDepth !== undefined ? { maxDepth: config.maxDepth } : {},
     ...config.persona !== undefined ? { persona: config.persona } : {},
     ...config.toolFilter !== undefined ? { toolFilter: config.toolFilter } : {},
@@ -281,7 +290,8 @@ function resolveConfig(config: Config): ResolvedConfig {
 }
 
 /**
- * Register the `subagent_start` tool while the configured backend provider is
+ * Register the `subagent_route` tool (or the configured `toolName`) while the
+ * configured backend provider is
  * available, mirroring the provider lifecycle so sibling load order and HMR
  * replacement cannot leave a dead tool registered.
  * @param ctx - context carrying the tool registry and subagent service.
@@ -378,7 +388,7 @@ export function apply(ctx: Context, config: Config): void {
       async execute(args, exec) {
         const parent = exec.agent
         if (parent === undefined) {
-          throw new Error('subagent_start requires a live parent agent (exec.agent was undefined)')
+          throw new Error('this delegation tool requires a live parent agent (exec.agent was undefined)')
         }
         assertProviderAllowed(args.provider, resolved.allowedProviders)
 

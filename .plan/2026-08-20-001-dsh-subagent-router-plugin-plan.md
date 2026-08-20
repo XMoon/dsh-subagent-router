@@ -4,6 +4,12 @@
 >
 > 本计划按 2026-08-19 当前 `deepseek-ai/deepseek-harness` master 架构编写，参考代码快照主要落在提交 `99f6f02fecdb7dff40c3fbc9470f5907c29f74ca` 附近。实现时应再次对照当前 master，避免复制已经发生变化的私有实现。
 
+> **2026-08-20 名称迁移注记**：本历史计划写作时的默认工具名 `subagent_route`
+> 已按最终产品决策改为 `subagent_route`（见
+> `2026-08-20-002-dsh-subagent-router-final-optimization-plan.md` §10）。
+> 本文档中所有 `subagent_route` 已统一替换为 `subagent_route`，仅作历史
+> 记录一致性处理。
+
 ---
 
 ## 1. 项目结论
@@ -15,7 +21,7 @@
 ```text
 Main Agent
    │
-   │ subagent_start(...)
+   │ subagent_route(...)
    ▼
 自定义 model-facing Consumer plugin
    │
@@ -78,7 +84,7 @@ ctx.subagents.followup(...)
 插件必须提供一个新的 model-facing tool，建议默认命名：
 
 ```text
-subagent_start
+subagent_route
 ```
 
 示例：
@@ -118,7 +124,7 @@ interrupt_agent
 ### 创建
 
 ```text
-subagent_start
+subagent_route
   -> startContinuable()
   -> child Session 创建
   -> 初始 prompt 被 inbox 接受
@@ -339,7 +345,7 @@ xai
 ...
 ```
 
-它由模型调用 `subagent_start` 时传入：
+它由模型调用 `subagent_route` 时传入：
 
 ```json
 {
@@ -391,7 +397,7 @@ export const name = 'tool-subagent-router'
 默认 model-facing tool：
 
 ```text
-subagent_start
+subagent_route
 ```
 
 这里的 “router” 指本 Consumer 负责把模型选择的 LLM route 放入 child composition，而不是新建一个 Subagent Runtime。
@@ -490,7 +496,7 @@ export interface Config {
 
   /**
    * Model-facing tool name.
-   * Defaults to subagent_start.
+   * Defaults to subagent_route.
    */
   toolName?: string
 
@@ -528,7 +534,7 @@ export interface Config {
 ```ts
 export const Config: z<Config> = z.object({
   subagentProvider: z.string().default('spawn'),
-  toolName: z.string().default('subagent_start'),
+  toolName: z.string().default('subagent_route'),
   maxDepth: z.union([
     z.natural().max(Number.MAX_SAFE_INTEGER),
     z.const('provider-managed' as const),
@@ -778,7 +784,7 @@ subagent_continue(
 插件本身只注册：
 
 ```text
-subagent_start
+subagent_route
 ```
 
 不要注册：
@@ -818,7 +824,7 @@ send_message(subagent_id, message)
 
 ---
 
-# 16. `subagent_start` 的执行逻辑
+# 16. `subagent_route` 的执行逻辑
 
 推荐核心逻辑：
 
@@ -827,7 +833,7 @@ async execute(args, exec) {
   const parent = exec.agent
   if (parent === undefined) {
     throw new Error(
-      'subagent_start requires an agent-owned tool execution context',
+      'subagent_route requires an agent-owned tool execution context',
     )
   }
 
@@ -1042,7 +1048,7 @@ subagent/provider-removed
 ```text
 configured backend available
         ↓
-register subagent_start
+register subagent_route
 
 backend removed / HMR
         ↓
@@ -1136,7 +1142,7 @@ if (!listModels().includes(model)) reject
 ### 无 Agent execution context
 
 ```text
-subagent_start requires an agent-owned tool execution context
+subagent_route requires an agent-owned tool execution context
 ```
 
 ### provider 被 deployment allowlist 拒绝
@@ -1618,7 +1624,7 @@ tsconfig.host.json
       name: '@deepseek-ai/dsh-tool-subagent-router'
       config:
         subagentProvider: spawn
-        toolName: subagent_start
+        toolName: subagent_route
         maxDepth: 3
         allowedProviders:
           - openai
@@ -1671,7 +1677,7 @@ Web 当前是 preset-owned agent-plane tool composition。
 因此如果用户最终要在 Web 某个 preset 里使用：
 
 ```text
-subagent_start
+subagent_route
 ```
 
 仍需将插件放在该 Agent 可见的 composition scope。
@@ -1705,7 +1711,7 @@ tests/tool-subagent-router.spec.ts
 ### Config
 
 - 默认 `subagentProvider = spawn`
-- 默认 `toolName = subagent_start`
+- 默认 `toolName = subagent_route`
 - 默认 `maxDepth = 3`
 - omission 不把 `toolFilter` 变成 empty allowlist
 - invalid maxDepth 被拒绝
@@ -2005,7 +2011,7 @@ User:
 Delegate this review to openai/gpt-5.6.
 
 Parent Agent:
-calls subagent_start
+calls subagent_route
 
 Tool:
 returns subagent id
@@ -2598,8 +2604,8 @@ ctx.subagents owns it
 
 ## Functional
 
-- [ ] `subagent_start` 可以动态指定 LLM provider
-- [ ] `subagent_start` 可以动态指定 model
+- [ ] `subagent_route` 可以动态指定 LLM provider
+- [ ] `subagent_route` 可以动态指定 model
 - [ ] child 使用 `spawn` continuable backend
 - [ ] 返回 durable `subagentId`
 - [ ] child descriptor 保存 `agentProvider`
@@ -2657,7 +2663,7 @@ ctx.subagents owns it
 主 Agent：
 
 ```json
-subagent_start({
+subagent_route({
   "description": "Review current diff",
   "prompt": "Review the current git diff for correctness, regressions, security issues and missing tests.",
   "provider": "openai",
@@ -2878,7 +2884,7 @@ packages/subagent/tool-subagent-control/README.md
 
 ```text
 一个新 tool：
-  subagent_start
+  subagent_route
 
 四个核心参数：
   description

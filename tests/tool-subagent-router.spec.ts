@@ -2,7 +2,7 @@
  * Package integration suite for `@xmoon76/dsh-subagent-router`. Boots the
  * REAL continuation graph (agent loop, tool registry, subagent runtime, spawn
  * provider, JSONL persistence) with a scripted LLM adapter and drives the
- * registered `subagent_start` tool through `ctx.tools.execute` — everything
+ * registered `subagent_route` tool through `ctx.tools.execute` — everything
  * downstream of the child boundary is the shipping code path.
  */
 
@@ -16,12 +16,12 @@ import { bootHarness, cleanupRoots, textResponse, type Harness } from './harness
 const testToolSignal = new AbortController().signal
 
 let callCounter = 0
-function callStart(ctx: Context, args: unknown, over: { agent?: unknown; signal?: AbortSignal } = {}) {
+function callStart(ctx: Context, args: unknown, over: { agent?: unknown; signal?: AbortSignal; name?: string } = {}) {
   const agent = 'agent' in over ? over.agent : undefined
   return ctx.tools.execute({
     signal: over.signal ?? testToolSignal,
     callId: CallId(`call-${++callCounter}`),
-    name: 'subagent_start',
+    name: over.name ?? 'subagent_route',
     arguments: args,
     ...agent !== undefined ? { agent: agent as never } : {},
   })
@@ -79,15 +79,15 @@ describe('provider lifecycle / HMR', () => {
       // Direct apply (schema bypass): the tool must be absent while the
       // provider is missing, then appear when the backend registers.
       tool.apply(ctx, { executionMode: 'continuable', subagentProvider: 'late-spawn' })
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(false)
       expect(messages.some(message => message.includes('late-spawn'))).toBe(true)
 
       const SubagentSpawn = await import('@deepseek-ai/dsh-subagent-spawn-in-process')
       const fiber = await ctx.plugin(SubagentSpawn, { providerName: 'late-spawn' })
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(true)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(true)
 
       await fiber.dispose()
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(false)
     } finally {
       await ctx.fiber.dispose()
     }
@@ -103,21 +103,21 @@ describe('provider lifecycle / HMR', () => {
       const SubagentSpawn = await import('@deepseek-ai/dsh-subagent-spawn-in-process')
 
       const fiber = await ctx.plugin(tool, { executionMode: 'continuable', subagentProvider: 'hmr-spawn' })
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(false)
 
       const providerFiber = await ctx.plugin(SubagentSpawn, { providerName: 'hmr-spawn' })
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(true)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(true)
 
       // HMR: provider replaced.
       await providerFiber.dispose()
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(false)
 
       const providerFiber2 = await ctx.plugin(SubagentSpawn, { providerName: 'hmr-spawn' })
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(true)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(true)
 
       await providerFiber2.dispose()
       await fiber.dispose()
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(false)
     } finally {
       await ctx.fiber.dispose()
     }
@@ -134,23 +134,23 @@ describe('provider lifecycle / HMR', () => {
 
       const fiber = await ctx.plugin(tool, { executionMode: 'continuable', subagentProvider: 'gone-spawn' })
       const providerFiber = await ctx.plugin(SubagentSpawn, { providerName: 'gone-spawn' })
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(true)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(true)
 
       // A re-added event while the tool is already registered is a no-op
       // (disposeTool is defined, so mount must not run again).
       const liveProvider = ctx.subagents.getProvider('gone-spawn')
       if (liveProvider === undefined) throw new Error('expected the registered provider')
       ctx.emit('subagent/provider-added', liveProvider)
-      expect(ctx.tools.schemas().filter(s => s.name === 'subagent_start')).toHaveLength(1)
+      expect(ctx.tools.schemas().filter(s => s.name === 'subagent_route')).toHaveLength(1)
 
       // First removal unregisters the tool (disposeTool becomes undefined).
       await providerFiber.dispose()
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(false)
 
       // A second removal with no re-add finds disposeTool already undefined and
       // must be a no-op (no double-dispose, no throw).
       ctx.emit('subagent/provider-removed', 'gone-spawn')
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(false)
 
       await fiber.dispose()
     } finally {
@@ -162,9 +162,9 @@ describe('provider lifecycle / HMR', () => {
     const h = await bootHarness()
     try {
       const fiber = await h.ctx.plugin(tool, { executionMode: 'continuable', subagentProvider: 'spawn' })
-      expect(h.ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(true)
+      expect(h.ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(true)
       await fiber.dispose()
-      expect(h.ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+      expect(h.ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(false)
     } finally {
       await h.ctx.fiber.dispose()
       h.cleanup()
@@ -226,7 +226,7 @@ describe('provider lifecycle / HMR', () => {
       // Tool first: the provider is absent, so the tool registers its
       // provider-added listener and waits.
       await ctx.plugin(tool, { executionMode: 'continuable', subagentProvider: 'late-no-continuable' })
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(false)
 
       // A provider WITHOUT prepareContinuable arrives later: the event-driven
       // mount must fail loud (the registration rejects), and no tool may be
@@ -243,7 +243,7 @@ describe('provider lifecycle / HMR', () => {
           })
         },
       })).rejects.toThrow(/does not support continuable children/)
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(false)
     } finally {
       await ctx.fiber.dispose()
     }
@@ -251,11 +251,11 @@ describe('provider lifecycle / HMR', () => {
 })
 
 describe('Config', () => {
-  it('defaults subagentProvider to spawn, executionMode to continuable, toolName to subagent_start, maxDepth to 3', () => {
+  it('defaults subagentProvider to spawn, executionMode to continuable, toolName to subagent_route, maxDepth to 3', () => {
     const config = tool.Config({}) as unknown as Record<string, unknown>
     expect(config.subagentProvider).toBe('spawn')
     expect(config.executionMode).toBe('continuable')
-    expect(config.toolName).toBe('subagent_start')
+    expect(config.toolName).toBe('subagent_route')
     expect(config.maxDepth).toBe(3)
   })
 
@@ -284,7 +284,7 @@ describe('Config', () => {
     try {
       // Direct apply bypasses Schemastery defaults; the fallbacks must hold.
       tool.apply(h.ctx, {})
-      expect(h.ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(true)
+      expect(h.ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(true)
       const result = await callStart(h.ctx, {
         description: 'd',
         prompt: 'p',
@@ -304,7 +304,7 @@ describe('tool schema', () => {
     const h = await bootHarness()
     try {
       await mountTool(h)
-      const schema = h.ctx.tools.schemas().find(s => s.name === 'subagent_start')
+      const schema = h.ctx.tools.schemas().find(s => s.name === 'subagent_route')
       expect(schema).toBeDefined()
       const props = (schema!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
       expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider'])
@@ -325,8 +325,8 @@ describe('tool schema', () => {
   it('wording follows provider.inheritsParentContext: spawn says standalone prompt, fork says inherits', async () => {
     const h = await bootHarness({ withFork: true })
     try {
-      await h.ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'fork' })
-      const forkSchema = h.ctx.tools.schemas().find(s => s.name === 'subagent_start')
+      await h.ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
+      const forkSchema = h.ctx.tools.schemas().find(s => s.name === 'subagent_fork_route')
       expect(forkSchema).toBeDefined()
       if (forkSchema === undefined) throw new Error('expected the fork schema')
       expect(forkSchema.description).toContain('inherits this conversation')
@@ -515,14 +515,14 @@ describe('execution: continuable start', () => {
     }
   })
 
-  it('classifies subagent_start calls as concurrency-safe (sibling delegations overlap)', async () => {
+  it('classifies subagent_route calls as concurrency-safe (sibling delegations overlap)', async () => {
     const h = await bootHarness()
     try {
       await mountTool(h)
       const mode = h.ctx.tools.executionMode({
         signal: testToolSignal,
         callId: CallId('concurrency-check'),
-        name: 'subagent_start',
+        name: 'subagent_route',
         arguments: { description: 'd', prompt: 'p', provider: 'mock', model: 'mock' },
         agent: h.parent,
       })
@@ -538,13 +538,13 @@ describe('execution: one-shot mode', () => {
   it('returns the child final output for a one-shot fork run', async () => {
     const h = await bootHarness({ withFork: true, script: [textResponse('fork child output')] })
     try {
-      await h.ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'fork' })
+      await h.ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
       const result = await callStart(h.ctx, {
         description: 'fork task',
         prompt: 'analyze the completed turns',
         provider: 'mock',
         model: 'mock',
-      }, { agent: h.parent })
+      }, { agent: h.parent, name: 'subagent_fork_route' })
       expect(result.isError).toBe(false)
       expect(result.value).toMatchObject({
         kind: 'one-shot',
@@ -561,7 +561,7 @@ describe('execution: one-shot mode', () => {
   it('maps a non-completed stop reason to an errored result with partial output', async () => {
     const h = await bootHarness({ withFork: true })
     try {
-      await h.ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'fork' })
+      await h.ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
       // No script entry: the child's model call fails, which settles the run
       // with stopReason error and no output.
       const result = await callStart(h.ctx, {
@@ -569,7 +569,7 @@ describe('execution: one-shot mode', () => {
         prompt: 'do something',
         provider: 'mock',
         model: 'mock',
-      }, { agent: h.parent })
+      }, { agent: h.parent, name: 'subagent_fork_route' })
       expect(result.isError).toBe(true)
       expect(text(result)).toContain('subagent run failed')
     } finally {
@@ -593,12 +593,12 @@ describe('execution: one-shot mode', () => {
       await ctx.plugin(SubagentRuntime)
       const { mountScriptedOneShotProvider } = await import('./harness.ts')
       mountScriptedOneShotProvider(ctx, { name: 'scripted', reply: 'partial answer', stopReason })
-      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'scripted', maxDepth: 'provider-managed' })
+      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'scripted', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
 
       const result = await ctx.tools.execute({
         signal: testToolSignal,
         callId: CallId('stop-reason'),
-        name: 'subagent_start',
+        name: 'subagent_fork_route',
         arguments: { description: 'd', prompt: 'p', provider: 'mock', model: 'mock' },
         agent: { id: SessionId('parent') } as never,
       })
@@ -620,12 +620,12 @@ describe('execution: one-shot mode', () => {
       await ctx.plugin(SubagentRuntime)
       const { mountScriptedOneShotProvider } = await import('./harness.ts')
       mountScriptedOneShotProvider(ctx, { name: 'double-fail', stopReason: 'error', disposeFails: true })
-      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'double-fail', maxDepth: 'provider-managed' })
+      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'double-fail', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
 
       const result = await ctx.tools.execute({
         signal: testToolSignal,
         callId: CallId('double-fail'),
-        name: 'subagent_start',
+        name: 'subagent_fork_route',
         arguments: { description: 'd', prompt: 'p', provider: 'mock', model: 'mock' },
         agent: { id: SessionId('parent') } as never,
       })
@@ -645,12 +645,12 @@ describe('execution: one-shot mode', () => {
       await ctx.plugin(SubagentRuntime)
       const { mountScriptedOneShotProvider } = await import('./harness.ts')
       mountScriptedOneShotProvider(ctx, { name: 'dispose-only-fail', reply: 'good output', disposeFails: true })
-      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'dispose-only-fail', maxDepth: 'provider-managed' })
+      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'dispose-only-fail', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
 
       const result = await ctx.tools.execute({
         signal: testToolSignal,
         callId: CallId('dispose-only-fail'),
-        name: 'subagent_start',
+        name: 'subagent_fork_route',
         arguments: { description: 'd', prompt: 'p', provider: 'mock', model: 'mock' },
         agent: { id: SessionId('parent') } as never,
       })
@@ -670,12 +670,12 @@ describe('execution: one-shot mode', () => {
       await ctx.plugin(SubagentRuntime)
       const { mountScriptedOneShotProvider } = await import('./harness.ts')
       mountScriptedOneShotProvider(ctx, { name: 'no-output', stopReason: 'refusal' })
-      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'no-output', maxDepth: 'provider-managed' })
+      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'no-output', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
 
       const result = await ctx.tools.execute({
         signal: testToolSignal,
         callId: CallId('no-output'),
-        name: 'subagent_start',
+        name: 'subagent_fork_route',
         arguments: { description: 'd', prompt: 'p', provider: 'mock', model: 'mock' },
         agent: { id: SessionId('parent') } as never,
       })
@@ -852,7 +852,7 @@ describe('toolName collision defense', () => {
       await expect(ctx.plugin(SubagentSpawn, { providerName: 'late-collision-spawn' }))
         .rejects.toThrow(/already registered/)
       expect(ctx.tools.schemas().filter(s => s.name === 'late_target')).toHaveLength(1)
-      expect(ctx.tools.schemas().some(s => s.name === 'subagent_start')).toBe(false)
+      expect(ctx.tools.schemas().some(s => s.name === 'subagent_route')).toBe(false)
     } finally {
       await ctx.fiber.dispose()
     }

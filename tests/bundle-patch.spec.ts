@@ -66,14 +66,19 @@ describe('cordis.patch.yml bundle contract', () => {
     expect(document.length).toBeGreaterThan(0)
   })
 
-  it('inserts exactly the tool-subagent-router row, uniquely', () => {
+  it('inserts exactly the two router rows, uniquely, with distinct tool names', () => {
     const rows = parsePatch().flatMap(entry => {
       const record = entry as PatchRow
       return record.insert !== undefined && Array.isArray(record.insert)
         ? record.insert
         : [entry]
     })
-    expect(rows.map(row => isRecord(row) ? row.id : undefined)).toEqual(['tool-subagent-router'])
+    expect(rows.map(row => isRecord(row) ? row.id : undefined))
+      .toEqual(['tool-subagent-router', 'tool-subagent-router-fork'])
+    // The two instances use distinct non-official tool names.
+    const toolNames = rows
+      .map(row => isRecord(row) && row.config ? (row.config as { toolName?: unknown }).toolName : undefined)
+    expect(toolNames).toEqual(['subagent_route', 'subagent_fork_route'])
   })
 
   it('declares every inserted plugin package in the bundle dependencies (self allowed)', () => {

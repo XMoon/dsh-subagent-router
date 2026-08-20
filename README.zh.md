@@ -6,13 +6,13 @@
 
 ## 安装(以 DSH profile bundle 方式)
 
-本包以 DSH **profile bundle** 形式发布:其 `cordis.patch.yml`(`dsh.bundle.patch`)会在 profile 组合中自动插入 `tool-subagent-router` 行。前提是 profile 的 bundles 包含 `@deepseek-ai/dsh-base`(所有官方 `web`/`headless` 模板都满足)——`subagents` 注册表及其 `spawn` 后端来自该 base 层。
+本包以 DSH **profile bundle** 形式发布:其 `cordis.patch.yml`(`dsh.bundle.patch`)会在 profile 组合中自动插入**两个** router 行——`tool-subagent-router`(spawn + continuable,`subagent_route`)与 `tool-subagent-router-fork`(fork + one-shot,`subagent_fork_route`)。前提是 profile 的 bundles 包含 `@deepseek-ai/dsh-base`(所有官方 `web`/`headless` 模板都满足)——`subagents` 注册表及其 `spawn`/`fork` 后端来自该 base 层。
 
 ```sh
 dsh plugin --profile <name> add @xmoon76/dsh-subagent-router
 ```
 
-该命令把包安装进 profile,并把它加入 profile 的 `dsh.profile.bundles` 层列表;下次启动时其 patch 按下方默认配置插入 `tool-subagent-router` 行。若要覆盖默认值,在 profile 自己的 `cordis.patch.yml` 里 patch 同一行 id(patch 会替换该行整个 `config`):
+该命令把包安装进 profile,并把它加入 profile 的 `dsh.profile.bundles` 层列表;下次启动时其 patch 按下方默认配置插入两个 router 行(`tool-subagent-router` 与 `tool-subagent-router-fork`)。若要覆盖默认值,在 profile 自己的 `cordis.patch.yml` 里 patch 对应行 id(patch 会替换该行整个 `config`):
 
 ```yaml
 - id: tool-subagent-router
@@ -23,11 +23,11 @@ dsh plugin --profile <name> add @xmoon76/dsh-subagent-router
 
 ## 使用指南(Usage walkthrough)
 
-下面是一个面向模型的实际调用流程。派发前请确认 profile 已注册 `subagent_start`，且所选 provider/model 路由已经配置。
+下面是一个面向模型的实际调用流程。派发前请确认 profile 已注册 router 工具(`subagent_route` / `subagent_fork_route`)，且所选 provider/model 路由已经配置。
 
 ### 启动可继续的子 agent
 
-`subagent_start` 的四个字段全部必填。模型只选择 LLM 路由；部署配置仍拥有后端与生命周期：
+`subagent_route` 的四个字段全部必填。模型只选择 LLM 路由；部署配置仍拥有后端与生命周期：
 
 ```jsonc
 {
@@ -69,17 +69,16 @@ continuable 结果只确认 inbox 已接受请求并返回持久 id，不包含�
 
 ### 启动动态 fork(one-shot)
 
-要让模型把**继承父会话已完成轮次**的 fork 子 agent 路由到指定 provider/model，请以不冲突的名字挂载第二个 router 实例(绑定 `fork + one-shot`；**不要**使用官方 `subagent_fork` 名字)：
+`subagent_fork_route` 由 bundle 默认挂载(fork + one-shot),因此**继承父会话已完成轮次**的 fork 子 agent 开箱即用。实例使用不冲突的名字(绝不用官方 `subagent_fork`)：
 
 ```yaml
-- insert:
-    - id: tool-subagent-router-fork
-      name: '@xmoon76/dsh-subagent-router'
-      config:
-        subagentProvider: fork
-        executionMode: one-shot
-        toolName: subagent_fork_route
-        maxDepth: 3
+# bundle 插入的默认值(可在 profile 里按 row id 覆盖)
+- id: tool-subagent-router-fork
+  config:
+    subagentProvider: fork
+    executionMode: one-shot
+    toolName: subagent_fork_route
+    maxDepth: 3
 ```
 
 模型调用：
@@ -112,7 +111,7 @@ Fork prompt 语义：子 agent 已经看到父会话的**已完成轮次**，`pr
 
 ## 契约(Contract)
 
-面向模型的工具 `subagent_start` 接受:
+面向模型的工具 `subagent_route` / `subagent_fork_route` 接受相同的四个参数:
 
 | 参数 | 必填 | 含义 |
 |---|---|---|
@@ -129,7 +128,7 @@ Fork prompt 语义：子 agent 已经看到父会话的**已完成轮次**，`pr
 |---|---|---|
 | `subagentProvider` | `spawn` | `ctx.subagents` provider 名。continuable 模式要求 `prepareContinuable`;one-shot 模式要求可 start 的 provider(fork 是受支持的 one-shot 后端)。 |
 | `executionMode` | `continuable` | `continuable` 调用 `startContinuable()` 并返回持久 subagent id;`one-shot` 调用 `start()` 并返回 run 的最终输出。绝不由模型选择。 |
-| `toolName` | `subagent_start` | 面向模型的工具名;每个已加载实例必须不同。 |
+| `toolName` | `subagent_route` | 面向模型的工具名;每个已加载实例必须不同。 |
 | `maxDepth` | `3` | 绝对委派深度上限,或 `'provider-managed'` 表示不设上限。 |
 | `persona` | — | 覆盖 `deployment:persona` 的每子 agent persona。 |
 | `toolFilter` | — | 每子 agent 的全局工具限制;要求 `toolFilter` 能力。 |
@@ -152,16 +151,25 @@ Fork prompt 语义：子 agent 已经看到父会话的**已完成轮次**，`pr
 本插件**不替换**官方 `subagent` / `subagent_fork` 工具。两者在同一 composition 中同时挂载时：
 
 ```text
-subagent            -> 官方(固定路由,@deepseek-ai/dsh-tool-subagent)
-subagent_fork       -> 官方(固定路由,@deepseek-ai/dsh-tool-subagent)
+subagent            -> 官方 fresh child,  固定路由,   continuable
+subagent_route      -> router  fresh child,  动态路由, continuable
+subagent_fork       -> 官方 继承已完成轮次,  固定路由,   one-shot
+subagent_fork_route -> router  继承已完成轮次,  动态路由, one-shot
 send_message        -> 官方(@deepseek-ai/dsh-tool-subagent-control)
 interrupt_agent     -> 官方(@deepseek-ai/dsh-tool-subagent-control)
 list_agents         -> 官方(@deepseek-ai/dsh-tool-subagent-control)
-subagent_start      -> router(动态路由,本插件)
-subagent_fork_route -> router fork one-shot(推荐的第二实例)
 ```
 
-router 从不 shadow、替换或修改官方工具定义：它只注册自己的 `toolName`,官方 schema 与行为保持原样(由共存测试套件锁定)。
+两个 router 工具与官方对应工具的唯一区别在 child route：官方实例使用部署固定的 provider/model,而 router 让模型在每次调用时选择 `provider`/`model`。其余完全一致：
+
+| 工具 | Child | 路由 | 生命周期 |
+|---|---|---|---|
+| `subagent` | fresh | 固定 | continuable(`send_message`) |
+| `subagent_route` | fresh | **动态** | continuable(`send_message`) |
+| `subagent_fork` | 继承已完成轮次 | 固定 | one-shot |
+| `subagent_fork_route` | 继承已完成轮次 | **动态** | one-shot |
+
+router 从不 shadow、替换或修改官方工具定义：它只注册自己的工具名,官方 schema 与行为保持原样(由共存测试套件锁定)。
 
 ## 支持矩阵(Support matrix)
 
@@ -178,7 +186,7 @@ router 是通用 provider Consumer,因此当 provider 暴露 `prepareContinuable
 
 - 每个已加载 router 实例需要**唯一**的 `toolName`。名字已被工具注册表占用时,mount 会在注册任何东西之前 loud 失败。
 - DSH 官方 subagent/control 名字(`subagent`、`subagent_fork`、`send_message`、`interrupt_agent`、`list_agents`)被配置为 router `toolName` 时给出专用诊断。
-- 永远不要把 router 的 `toolName` 配成 `subagent` 或 `subagent_fork`;请使用 `subagent_start`(默认)或为 fork 实例使用 `subagent_fork_route` 之类的名字。
+- 永远不要把 router 的 `toolName` 配成 `subagent` 或 `subagent_fork`。随 bundle 提供的是 `subagent_route`(spawn + continuable)与 `subagent_fork_route`(fork + one-shot);更多实例须自行选用唯一名字。
 
 ## 模型体验(Model Experience)
 
@@ -186,7 +194,7 @@ router 是通用 provider Consumer,因此当 provider 暴露 `prepareContinuable
 
 #### 模型看到什么
 
-注册的 `subagent_start` schema:`description`、`prompt`、`provider`、`model`,全部必填。`description`/`prompt` 文案跟随后端 provider 的 `inheritsParentContext`:全新子 agent 被告知要提供完整独立 prompt;fork 子 agent 被告知它已看到已完成轮次。不存在 `api_key`、`base_url`、`max_tokens`、`run_in_background` 或后端/模式参数。
+注册的 router schema(`subagent_route` / `subagent_fork_route`):`description`、`prompt`、`provider`、`model`,全部必填。`description`/`prompt` 文案跟随后端 provider 的 `inheritsParentContext`:全新子 agent 被告知要提供完整独立 prompt;fork 子 agent 被告知它已看到已完成轮次。不存在 `api_key`、`base_url`、`max_tokens`、`run_in_background` 或后端/模式参数。
 
 #### Token 影响
 
@@ -214,7 +222,7 @@ router 是通用 provider Consumer,因此当 provider 暴露 `prepareContinuable
 
 - **不支持会话中途切换模型** —— `provider`/`model` 在创建时固定;持久 descriptor 保存它们,因此恢复后的 Activation 仍使用创建时的路由。
 - **没有模型发现工具** —— 模型必须已经知道已配置的 provider/model id;只读发现工具延后。
-- **不能同步收集 continuable 子 agent 结果** —— `subagent_start` 在 inbox 接受时解析;子 agent 的 settlement 通过 DSH notice 机制到达,按 id 的 transcript 是详细来源。
+- **不能同步收集 continuable 子 agent 结果** —— `subagent_route` 在 inbox 接受时解析;子 agent 的 settlement 通过 DSH notice 机制到达,按 id 的 transcript 是详细来源。
 - **`maxTokens` 不可持久化** —— 每次 activation 的预算不保存在 DSH continuable descriptor 中,因此工具不暴露它。
 - **只能使用已配置的 LLM adapter/route** —— 子 agent 路由必须在请求时解析;`provider`/`model` 有效性可能直到子 agent 路由解析时才失败(按设计不做 `listModels()` 硬白名单)。
 - **继续控制需要官方 control 工具** —— `send_message` / `list_agents` / `interrupt_agent` 来自 `@deepseek-ai/dsh-tool-subagent-control`,需单独挂载。

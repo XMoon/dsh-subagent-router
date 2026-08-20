@@ -86,7 +86,7 @@ function callStart(h: Harness, args: Record<string, unknown>, over: { signal?: A
   return h.ctx.tools.execute({
     signal: over.signal ?? testToolSignal,
     callId: CallId(`fork-${++callCounter}`),
-    name: 'subagent_start',
+    name: 'subagent_fork_route',
     arguments: args,
     agent: h.parent,
   })
@@ -126,6 +126,8 @@ async function bootForkHarness(options: { parentTurn?: boolean } = {}) {
 }
 
 async function mountForkTool(h: Harness, config: Partial<tool.Config> = {}) {
+  // The fork instance always registers under its product name.
+  config = { toolName: 'subagent_fork_route', ...config }
   await h.ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'fork', ...config })
 }
 

@@ -171,7 +171,7 @@ const OFFICIAL_TOPOLOGY = [
 ] as const
 
 describe('real Loader composition', () => {
-  it('loads the plugin by name and exposes the subagent_start schema', async () => {
+  it('loads the plugin by name and exposes the subagent_route schema', async () => {
     context = await loadYaml([
       ...SERVICE_TOPOLOGY,
       "- name: '@xmoon76/dsh-subagent-router'",
@@ -187,7 +187,7 @@ describe('real Loader composition', () => {
       .map(entry => entry.options.name)
     expect(unloaded).toEqual([])
 
-    const schema = ctx.tools.schemas().find(s => s.name === 'subagent_start')
+    const schema = ctx.tools.schemas().find(s => s.name === 'subagent_route')
     expect(schema).toBeDefined()
     const props = (schema!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
     expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider'])
@@ -219,7 +219,7 @@ describe('real Loader composition', () => {
     const result = await ctx.tools.execute({
       signal: testToolSignal,
       callId: CallId('loader-1'),
-      name: 'subagent_start',
+      name: 'subagent_route',
       arguments: {
         description: 'loader task',
         prompt: 'do the thing',
@@ -274,7 +274,7 @@ describe('real Loader composition', () => {
     const result = await ctx.tools.execute({
       signal: testToolSignal,
       callId: CallId('loader-2'),
-      name: 'subagent_start',
+      name: 'subagent_route',
       arguments: {
         description: 'denied',
         prompt: 'x',
@@ -288,22 +288,33 @@ describe('real Loader composition', () => {
       .toContain('not allowed')
   })
 
-  it('mounts the router row from the shipped bundle patch layer', async () => {
+  it('mounts both router rows from the shipped bundle patch layer', async () => {
     // The profile composes a base topology (the dsh-base layer analogue) and
     // the bundle's patch on top — the same layered mechanism the profile
     // composer uses (applyEntryPatches over the base entry list). The bundle's
-    // own cordis.patch.yml supplies the router row.
-    context = await loadYaml([...SERVICE_TOPOLOGY], bundlePatch())
+    // own cordis.patch.yml supplies both router rows; the fork backend row is
+    // a dsh-base row a real profile has, added here for the minimal topology.
+    context = await loadYaml(
+      [...SERVICE_TOPOLOGY, "- name: '@deepseek-ai/dsh-subagent-fork-in-process'"],
+      bundlePatch(),
+    )
 
     const ctx = context
     if (ctx === undefined) throw new Error('expected a loaded context')
-    expect([...ctx.loader.entries()].some(entry => entry.options.name === '@xmoon76/dsh-subagent-router'))
-      .toBe(true)
+    expect([...ctx.loader.entries()].filter(entry => entry.options.name === '@xmoon76/dsh-subagent-router').length)
+      .toBe(2)
 
-    const schema = ctx.tools.schemas().find(s => s.name === 'subagent_start')
-    expect(schema).toBeDefined()
-    const props = (schema!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
-    expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider'])
+    // Both bundle instances registered under their distinct tool names.
+    const names = ctx.tools.schemas().map(s => s.name).sort()
+    expect(names).toContain('subagent_route')
+    expect(names).toContain('subagent_fork_route')
+    // Same model-facing parameter set on both.
+    for (const toolName of ['subagent_route', 'subagent_fork_route']) {
+      const schema = ctx.tools.schemas().find(s => s.name === toolName)
+      expect(schema).toBeDefined()
+      const props = (schema!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
+      expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider'])
+    }
   })
 
   it('coexists with the official tools at the Loader level: schemas unchanged, official subagent + subagent_fork + router fork all executable', async () => {
@@ -322,14 +333,17 @@ describe('real Loader composition', () => {
         .map(name => [name, officialSchemaOf(name)]),
     )
 
-    // The router joins the SAME context afterwards (as a bundle row would be
-    // mounted by the profile composer).
-    await ctx.plugin((await import('../src/index.ts')), { executionMode: 'one-shot', subagentProvider: 'fork' })
+    // The router joins the SAME context afterwards (as bundle rows would be
+    // mounted by the profile composer): BOTH default instances.
+    const router = await import('../src/index.ts')
+    await ctx.plugin(router, { subagentProvider: 'spawn', executionMode: 'continuable' })
+    await ctx.plugin(router, { subagentProvider: 'fork', executionMode: 'one-shot', toolName: 'subagent_fork_route' })
 
     const names = ctx.tools.schemas().map(s => s.name).sort()
     expect(names).toContain('subagent')
+    expect(names).toContain('subagent_route')
     expect(names).toContain('subagent_fork')
-    expect(names).toContain('subagent_start')
+    expect(names).toContain('subagent_fork_route')
     expect(names).toContain('send_message')
     expect(names).toContain('interrupt_agent')
     expect(names).toContain('list_agents')
@@ -339,10 +353,11 @@ describe('real Loader composition', () => {
       expect(officialSchemaOf(name)).toEqual(before.get(name))
     }
 
-    // Register the scripted route and drive ALL THREE delegation tools.
+    // Register the scripted route and drive ALL FOUR delegation tools.
     adapter = new RecordingAdapter([
       textResponse('official spawn answer'),
       textResponse('official fork answer'),
+      textResponse('router spawn answer'),
       textResponse('router fork answer'),
     ])
     ctx.llm.registerAdapter(['mock'], adapter)
@@ -383,11 +398,33 @@ describe('real Loader composition', () => {
     expect(officialFork.content.filter(b => b.type === 'text').map(b => b.text).join(''))
       .toBe('official fork answer')
 
-    // Router fork still executes.
+    // Router spawn (continuable) executes with the dynamic route.
+    const routedSpawn = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: CallId('loader-router-spawn'),
+      name: 'subagent_route',
+      arguments: {
+        description: 'router spawn',
+        prompt: 'go',
+        provider: 'mock',
+        model: 'mock',
+      },
+      agent: parent,
+    })
+    expect(routedSpawn.isError).toBe(false)
+    const routedSpawnText = routedSpawn.content.filter(b => b.type === 'text').map(b => b.text).join('')
+    expect(routedSpawnText).toMatch(/^started continuable subagent \S+$/)
+    const routedSpawnChildId = /^started continuable subagent (\S+)$/.exec(routedSpawnText)![1] as string
+    await vi.waitFor(() => {
+      expect(adapter!.requests.length).toBeGreaterThanOrEqual(2)
+    }, { timeout: 5_000 })
+    expect(routedSpawnChildId).toBeTruthy()
+
+    // Router fork (one-shot) still executes.
     const routed = await ctx.tools.execute({
       signal: testToolSignal,
       callId: CallId('loader-router-fork'),
-      name: 'subagent_start',
+      name: 'subagent_fork_route',
       arguments: {
         description: 'router fork',
         prompt: 'review',
@@ -400,6 +437,70 @@ describe('real Loader composition', () => {
     expect(routed.content.filter(b => b.type === 'text').map(b => b.text).join('')).toBe('router fork answer')
   })
 
+  it('bundle + official composition: all seven tools coexist and both router instances execute', async () => {
+    // The shipped bundle patch (both router rows) over the official base
+    // topology: the full real-profile surface.
+    context = await loadYaml([...OFFICIAL_TOPOLOGY], bundlePatch())
+
+    const ctx = context
+    if (ctx === undefined) throw new Error('expected a loaded context')
+    // Requirement: final tool set contains ALL of
+    // subagent / subagent_route / subagent_fork / subagent_fork_route /
+    // send_message / interrupt_agent / list_agents.
+    const names = ctx.tools.schemas().map(s => s.name).sort()
+    for (const expected of [
+      'subagent',
+      'subagent_route',
+      'subagent_fork',
+      'subagent_fork_route',
+      'send_message',
+      'interrupt_agent',
+      'list_agents',
+    ]) {
+      expect(names.filter(name => name === expected)).toHaveLength(1)
+    }
+
+    // Both router instances execute with the dynamic route:
+    // subagent_route -> startContinuable(spawn), subagent_fork_route -> start(fork).
+    adapter = new RecordingAdapter([
+      textResponse('router spawn answer'),
+      textResponse('router fork answer'),
+    ])
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const parent = ctx.agentLoop.create(SessionId('loader-bundle-coexist'), { provider: 'mock', model: 'mock' })
+    ctx.on('agent/pre-step', async ({ agent: subject }, next) => {
+      if (subject.id !== parent.id) return next()
+      return { kind: 'reject' as const }
+    })
+
+    const spawnResult = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: CallId('bundle-spawn'),
+      name: 'subagent_route',
+      arguments: { description: 'bundle spawn', prompt: 'go', provider: 'mock', model: 'mock' },
+      agent: parent,
+    })
+    expect(spawnResult.isError).toBe(false)
+    const spawnText = spawnResult.content.filter(b => b.type === 'text').map(b => b.text).join('')
+    expect(spawnText).toMatch(/^started continuable subagent \S+$/)
+    const spawnChildId = /^started continuable subagent (\S+)$/.exec(spawnText)![1] as string
+    await vi.waitFor(() => {
+      expect(adapter!.requests.length).toBeGreaterThanOrEqual(1)
+    }, { timeout: 5_000 })
+    expect(spawnChildId).toBeTruthy()
+
+    const forkResult = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: CallId('bundle-fork'),
+      name: 'subagent_fork_route',
+      arguments: { description: 'bundle fork', prompt: 'review', provider: 'mock', model: 'mock' },
+      agent: parent,
+    })
+    expect(forkResult.isError).toBe(false)
+    expect(forkResult.content.filter(b => b.type === 'text').map(b => b.text).join(''))
+      .toBe('router fork answer')
+  })
+
   it('lets a profile overlay override the bundle default router config', async () => {
     // The profile's own patch overrides the bundle row's whole config
     // (patch semantics: replace config for the row id).
@@ -410,7 +511,7 @@ describe('real Loader composition', () => {
         config: {
           subagentProvider: 'spawn',
           executionMode: 'continuable',
-          toolName: 'subagent_start',
+          toolName: 'subagent_route',
           maxDepth: 5,
           allowedProviders: ['deepseek-official'],
         },
@@ -428,18 +529,18 @@ describe('real Loader composition', () => {
     expect(finalConfig.maxDepth).toBe(5)
     expect(finalConfig.allowedProviders).toEqual(['deepseek-official'])
     expect(finalConfig.subagentProvider).toBe('spawn')
-    expect(finalConfig.toolName).toBe('subagent_start')
+    expect(finalConfig.toolName).toBe('subagent_route')
     // The bundle's default maxDepth 3 must NOT survive (full replacement).
     expect('maxDepth' in finalConfig ? finalConfig.maxDepth === 3 : false).toBe(false)
 
-    const schema = ctx.tools.schemas().find(s => s.name === 'subagent_start')
+    const schema = ctx.tools.schemas().find(s => s.name === 'subagent_route')
     expect(schema).toBeDefined()
     // Executing with a provider outside the override allowlist must fail.
     const parent = ctx.agentLoop.create(SessionId('loader-override'), { provider: 'mock', model: 'mock' })
     const result = await ctx.tools.execute({
       signal: testToolSignal,
       callId: CallId('loader-override-1'),
-      name: 'subagent_start',
+      name: 'subagent_route',
       arguments: { description: 'denied', prompt: 'x', provider: 'mock', model: 'mock' },
       agent: parent,
     })
@@ -448,48 +549,35 @@ describe('real Loader composition', () => {
       .toContain('not allowed')
   })
 
-  it('lets a profile overlay add a SECOND router instance bound to fork + one-shot', async () => {
-    // The fork backend row comes from the dsh-base layer in a real profile;
-    // this test's minimal topology adds it explicitly so the second instance's
-    // provider is present.
+  it('executes the bundle\'s default fork instance (subagent_fork_route) through the Loader', async () => {
+    // The bundle patch ships BOTH instances; the fork backend row comes from
+    // the dsh-base layer in a real profile, added here for the minimal
+    // topology. This proves the bundle's own fork+one-shot row works
+    // end-to-end (not just the spawn default).
     context = await loadYaml([...SERVICE_TOPOLOGY, "- name: '@deepseek-ai/dsh-subagent-fork-in-process'"], [
       ...bundlePatch(),
-      {
-        insert: [
-          {
-            id: 'tool-subagent-router-fork',
-            name: '@xmoon76/dsh-subagent-router',
-            config: {
-              subagentProvider: 'fork',
-              executionMode: 'one-shot',
-              toolName: 'subagent_fork_route',
-              maxDepth: 3,
-            },
-          },
-        ],
-      },
     ])
 
     const ctx = context
     if (ctx === undefined) throw new Error('expected a loaded context')
     // Both router instances registered under their distinct tool names.
     const names = ctx.tools.schemas().map(s => s.name).sort()
-    expect(names).toContain('subagent_start')
+    expect(names).toContain('subagent_route')
     expect(names).toContain('subagent_fork_route')
 
-    // Both Loader rows exist with their distinct ids, and the second row's
+    // Both Loader rows exist with their distinct ids, and the fork row's
     // final config binds fork + one-shot + subagent_fork_route.
     const rows = [...ctx.loader.entries()].filter(e => e.options.name === '@xmoon76/dsh-subagent-router')
     expect(rows.map(r => r.options.id)).toEqual(
       expect.arrayContaining(['tool-subagent-router', 'tool-subagent-router-fork']),
     )
-    const second = rows.find(r => r.options.id === 'tool-subagent-router-fork')
-    expect(second).toBeDefined()
-    const secondConfig = second!.options.config as Record<string, unknown>
-    expect(secondConfig.subagentProvider).toBe('fork')
-    expect(secondConfig.executionMode).toBe('one-shot')
-    expect(secondConfig.toolName).toBe('subagent_fork_route')
-    expect(secondConfig.maxDepth).toBe(3)
+    const forkRow = rows.find(r => r.options.id === 'tool-subagent-router-fork')
+    expect(forkRow).toBeDefined()
+    const forkConfig = forkRow!.options.config as Record<string, unknown>
+    expect(forkConfig.subagentProvider).toBe('fork')
+    expect(forkConfig.executionMode).toBe('one-shot')
+    expect(forkConfig.toolName).toBe('subagent_fork_route')
+    expect(forkConfig.maxDepth).toBe(3)
 
     // The fork instance executes a one-shot fork through the Loader.
     adapter = new RecordingAdapter([textResponse('second instance answer')])
