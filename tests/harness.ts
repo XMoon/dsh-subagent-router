@@ -84,6 +84,12 @@ export interface HarnessOptions {
   /** Whether to mount the fork provider under its default name. */
   withFork?: boolean
   /**
+   * Whether to keep the stand-in parent's own turns out of the model corpus
+   * (default true). Tests that need the parent to form REAL completed turns
+   * (fork inheritance) set this to false and size the script accordingly.
+   */
+  parkParent?: boolean
+  /**
    * Official `@deepseek-ai/dsh-tool-subagent` instances, mounted before the
    * router so coexistence tests exercise the real registry collision surface.
    * Each entry names the delegation tool and its fixed child route.
@@ -156,7 +162,7 @@ export async function bootHarness(options: HarnessOptions = {}): Promise<Harness
   const adapter = new MockAdapter(options.script ?? [])
   ctx.llm.registerAdapter(['mock'], adapter)
   const parent = ctx.agentLoop.create(SessionId('parent'), { provider: 'mock', model: 'mock' })
-  parkParent(ctx, parent)
+  if (options.parkParent !== false) parkParent(ctx, parent)
   return {
     ctx,
     parent,
