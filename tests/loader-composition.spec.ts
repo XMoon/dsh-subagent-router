@@ -176,6 +176,7 @@ describe('real Loader composition', () => {
       ...SERVICE_TOPOLOGY,
       "- name: '@xmoon76/dsh-subagent-router'",
       '  config:',
+      // Legacy `executionMode` alias still loads through the real Loader.
       '    executionMode: continuable',
       '    subagentProvider: spawn',
     ])
@@ -190,7 +191,7 @@ describe('real Loader composition', () => {
     const schema = ctx.tools.schemas().find(s => s.name === 'subagent_route')
     expect(schema).toBeDefined()
     const props = (schema!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
-    expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider'])
+    expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider', 'run_in_background'])
   })
 
   it('creates a routed continuable child through the loaded composition', async () => {
@@ -199,7 +200,7 @@ describe('real Loader composition', () => {
       ...SERVICE_TOPOLOGY,
       "- name: '@xmoon76/dsh-subagent-router'",
       '  config:',
-      '    executionMode: continuable',
+      '    backgroundMode: continuable',
       '    subagentProvider: spawn',
     ])
     // Register the scripted route after boot (the Loader composition carries
@@ -229,7 +230,7 @@ describe('real Loader composition', () => {
       agent: parent,
     })
     expect(result.isError).toBe(false)
-    const match = /^started continuable subagent (\S+)$/.exec(
+    const match = /^started subagent (\S+)$/.exec(
       result.content.filter(b => b.type === 'text').map(b => b.text).join(''),
     )
     expect(match).not.toBeNull()
@@ -262,7 +263,7 @@ describe('real Loader composition', () => {
       ...SERVICE_TOPOLOGY,
       "- name: '@xmoon76/dsh-subagent-router'",
       '  config:',
-      '    executionMode: continuable',
+      '    backgroundMode: continuable',
       '    subagentProvider: spawn',
       '    allowedProviders:',
       '      - allowed',
@@ -308,12 +309,13 @@ describe('real Loader composition', () => {
     const names = ctx.tools.schemas().map(s => s.name).sort()
     expect(names).toContain('subagent_route')
     expect(names).toContain('subagent_fork_route')
-    // Same model-facing parameter set on both.
+    // Same model-facing parameter set on both (description/prompt/provider/
+    // model plus the optional run_in_background scheduling override).
     for (const toolName of ['subagent_route', 'subagent_fork_route']) {
       const schema = ctx.tools.schemas().find(s => s.name === toolName)
       expect(schema).toBeDefined()
       const props = (schema!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
-      expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider'])
+      expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider', 'run_in_background'])
     }
   })
 
@@ -336,8 +338,8 @@ describe('real Loader composition', () => {
     // The router joins the SAME context afterwards (as bundle rows would be
     // mounted by the profile composer): BOTH default instances.
     const router = await import('../src/index.ts')
-    await ctx.plugin(router, { subagentProvider: 'spawn', executionMode: 'continuable' })
-    await ctx.plugin(router, { subagentProvider: 'fork', executionMode: 'one-shot', toolName: 'subagent_fork_route' })
+    await ctx.plugin(router, { subagentProvider: 'spawn', backgroundMode: 'continuable' })
+    await ctx.plugin(router, { subagentProvider: 'fork', backgroundMode: 'one-shot', toolName: 'subagent_fork_route' })
 
     const names = ctx.tools.schemas().map(s => s.name).sort()
     expect(names).toContain('subagent')
@@ -413,8 +415,8 @@ describe('real Loader composition', () => {
     })
     expect(routedSpawn.isError).toBe(false)
     const routedSpawnText = routedSpawn.content.filter(b => b.type === 'text').map(b => b.text).join('')
-    expect(routedSpawnText).toMatch(/^started continuable subagent \S+$/)
-    const routedSpawnChildId = /^started continuable subagent (\S+)$/.exec(routedSpawnText)![1] as string
+    expect(routedSpawnText).toMatch(/^started subagent \S+$/)
+    const routedSpawnChildId = /^started subagent (\S+)$/.exec(routedSpawnText)![1] as string
     await vi.waitFor(() => {
       expect(adapter!.requests.length).toBeGreaterThanOrEqual(2)
     }, { timeout: 5_000 })
@@ -482,8 +484,8 @@ describe('real Loader composition', () => {
     })
     expect(spawnResult.isError).toBe(false)
     const spawnText = spawnResult.content.filter(b => b.type === 'text').map(b => b.text).join('')
-    expect(spawnText).toMatch(/^started continuable subagent \S+$/)
-    const spawnChildId = /^started continuable subagent (\S+)$/.exec(spawnText)![1] as string
+    expect(spawnText).toMatch(/^started subagent \S+$/)
+    const spawnChildId = /^started subagent (\S+)$/.exec(spawnText)![1] as string
     await vi.waitFor(() => {
       expect(adapter!.requests.length).toBeGreaterThanOrEqual(1)
     }, { timeout: 5_000 })
@@ -510,7 +512,7 @@ describe('real Loader composition', () => {
         id: 'tool-subagent-router',
         config: {
           subagentProvider: 'spawn',
-          executionMode: 'continuable',
+          backgroundMode: 'continuable',
           toolName: 'subagent_route',
           maxDepth: 5,
           allowedProviders: ['deepseek-official'],
@@ -575,7 +577,8 @@ describe('real Loader composition', () => {
     expect(forkRow).toBeDefined()
     const forkConfig = forkRow!.options.config as Record<string, unknown>
     expect(forkConfig.subagentProvider).toBe('fork')
-    expect(forkConfig.executionMode).toBe('one-shot')
+    expect(forkConfig.backgroundMode).toBe('one-shot')
+    expect(forkConfig.enableRunInBackground).toBe(true)
     expect(forkConfig.toolName).toBe('subagent_fork_route')
     expect(forkConfig.maxDepth).toBe(3)
 

@@ -2,15 +2,24 @@
  * Model-facing delegation tool that routes a child subagent to a
  * model-selected configured LLM provider/model. The subagent backend is
  * deployment-owned (`subagentProvider`, default `spawn`); the plugin instance's
- * `executionMode` selects between a durable continuable child
- * (`ctx.subagents.startContinuable()`) and a one-shot run
- * (`ctx.subagents.start()`). The model never selects the backend or the mode.
+ * `backgroundMode` selects the default scheduling policy between a durable
+ * continuable child (`ctx.subagents.startContinuable()`) and a one-shot run
+ * (`ctx.subagents.start()`). The model never selects the backend or the mode;
+ * it may only override the per-call scheduling with the optional
+ * `run_in_background` parameter, exactly like the official
+ * `@deepseek-ai/dsh-tool-subagent` tools.
  *
- * Continuable children return a durable subagent id immediately after their
- * initial prompt is accepted; later turns use the official
- * `send_message` / `list_agents` / `interrupt_agent` tools from
- * `@deepseek-ai/dsh-tool-subagent-control`. One-shot children return the run's
- * final output.
+ * Scheduling matrix (mirrors the official tools):
+ * - `backgroundMode: 'continuable'` (default): `run_in_background` defaults
+ *   to `true` — the call returns a durable subagent id immediately after the
+ *   initial prompt is accepted; later turns use the official `send_message` /
+ *   `list_agents` / `interrupt_agent` tools from
+ *   `@deepseek-ai/dsh-tool-subagent-control`. `run_in_background: false`
+ *   waits for the child's final output instead.
+ * - `backgroundMode: 'one-shot'`: `run_in_background` defaults to `false` —
+ *   the call waits and returns the run's final output. `run_in_background:
+ *   true` registers a background Task (`ctx.jobs`) and returns a job id;
+ *   collect with `job_output` and stop with `job_kill`.
  * @module @xmoon76/dsh-subagent-router
  */
 
@@ -20,15 +29,19 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { AgentOptions } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { JsonValue } from '@deepseek-ai/dsh-session'
-import { assertSubagentMaxDepth } from '@deepseek-ai/dsh-subagent'
+import { assertSubagentMaxDepth, settleRun } from '@deepseek-ai/dsh-subagent'
 import type {
   SubagentProvider,
   SubagentResult,
   SubagentRun,
 } from '@deepseek-ai/dsh-subagent'
+import type { JobOutcome } from '@deepseek-ai/dsh-jobs'
 
 export const name = 'tool-subagent-router'
-export const inject = ['tools', 'subagents']
+export const inject = ['tools', 'subagents', 'systemPrompt']
+
+/** Prompt order after bounded delegation policy and before child reporting. */
+const SUBAGENT_SECTION_ORDER = 116.5
 
 /**
  * DSH official subagent/control tool names this plugin must never shadow.
@@ -46,12 +59,14 @@ export const OFFICIAL_SUBAGENT_TOOL_NAMES = new Set([
 ])
 
 /**
- * Which child lifecycle this plugin instance establishes. Never exposed to the
- * model: the model selects only the LLM route (provider/model).
+ * Which child lifecycle this plugin instance establishes as its default
+ * scheduling policy. Never exposed to the model: the model selects only the
+ * LLM route (provider/model) and may override one call's scheduling with
+ * `run_in_background`.
  */
 export type ExecutionMode = 'continuable' | 'one-shot'
 
-/** Config: backend selection, lifecycle mode, and deployment-side route policy. */
+/** Config: backend selection, scheduling policy, and deployment-side route policy. */
 export interface Config {
   /**
    * The `ctx.subagents` provider name to delegate to (default `spawn`).
@@ -61,11 +76,25 @@ export interface Config {
    */
   subagentProvider?: string
   /**
-   * Child lifecycle established per call (default `continuable`).
+   * Default scheduling policy (canonical name, default `continuable`).
    * `continuable` calls `startContinuable()` and returns a durable subagent
    * id; `one-shot` calls `start()` and returns the run's final output.
+   * `run_in_background` overrides the default per call.
+   */
+  backgroundMode?: ExecutionMode
+  /**
+   * Legacy alias for {@link Config.backgroundMode}. Configured together with
+   * `backgroundMode` they must agree, otherwise the plugin fails loud at
+   * startup.
+   * @deprecated use `backgroundMode`
    */
   executionMode?: ExecutionMode
+  /**
+   * Whether the model-facing `run_in_background` parameter exists and is
+   * honored (default `true`). When `false`, every call runs in the foreground
+   * and a forged `run_in_background: true` argument is rejected in `execute`.
+   */
+  enableRunInBackground?: boolean
   /**
    * Model-facing tool name (default `subagent_route`). Each loaded instance
    * must use a distinct name; never use the official `subagent` /
@@ -97,7 +126,13 @@ export interface Config {
 
 export const Config: z<Config> = z.object({
   subagentProvider: z.string().default('spawn'),
-  executionMode: z.union(['continuable', 'one-shot'] as const).default('continuable'),
+  // Preserve omission of both mode keys: the canonical `backgroundMode` and
+  // the legacy `executionMode` alias resolve together in `resolveConfig`, and
+  // a schema default on either would turn a legacy-only config into a
+  // spurious disagreement.
+  backgroundMode: z.union(['continuable', 'one-shot'] as const),
+  executionMode: z.union(['continuable', 'one-shot'] as const),
+  enableRunInBackground: z.boolean().default(true),
   toolName: z.string().default('subagent_route'),
   maxDepth: z.union([
     z.natural().max(Number.MAX_SAFE_INTEGER),
@@ -159,13 +194,21 @@ function stopReasonError(result: SubagentResult): string | undefined {
   }
 }
 
-/** Append the child's preserved partial answer to a stop-reason error. */
-function withPartialText(error: string, output: ContentBlock[]): string {
-  const text = output
+/**
+ * Append provider-authored failure detail and the child's preserved partial
+ * answer to a stop-reason error, keeping diagnostic text separate from the
+ * child's assistant output.
+ * @param error - the stop-reason headline.
+ * @param result - the child's terminal result.
+ * @returns the headline, diagnostic, and partial text that are present.
+ */
+function withDiagnosticAndPartialText(error: string, result: SubagentResult): string {
+  const diagnostic = result.diagnostic === undefined ? '' : `\nDiagnostic: ${result.diagnostic}`
+  const text = result.output
     .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
     .map(block => block.text)
     .join('')
-  return text.length === 0 ? error : `${error}\nPartial output before the run ended:\n${text}`
+  return `${error}${diagnostic}${text.length === 0 ? '' : `\nPartial output before the run ended:\n${text}`}`
 }
 
 /** Render text blocks from the canonical JSON block array. */
@@ -219,26 +262,26 @@ function providerWording(inheritsConversation: boolean): { description: string; 
   }
 }
 
-/** The one-shot run's canonical output. */
-interface OneShotToolResult {
-  readonly kind: 'one-shot'
+/** The foreground run's canonical output. */
+interface ForegroundToolResult {
+  readonly kind: 'foreground'
   readonly runId: SubagentRun['id']
   readonly output: JsonValue[]
 }
 
 /**
- * Collect and release one one-shot run without letting disposal replace an
+ * Collect and release one foreground run without letting disposal replace an
  * independent result failure.
  */
-async function settleOneShotRun(run: SubagentRun): Promise<OneShotToolResult> {
+async function settleForegroundRun(run: SubagentRun): Promise<ForegroundToolResult> {
   const [execution] = await Promise.allSettled([
-    run.result.then((result): OneShotToolResult => {
+    run.result.then((result): ForegroundToolResult => {
       const error = stopReasonError(result)
       if (error !== undefined) {
-        throw new Error(withPartialText(error, result.output))
+        throw new Error(withDiagnosticAndPartialText(error, result))
       }
       return {
-        kind: 'one-shot',
+        kind: 'foreground',
         runId: run.id,
         output: result.output as unknown as JsonValue[],
       }
@@ -258,10 +301,27 @@ async function settleOneShotRun(run: SubagentRun): Promise<OneShotToolResult> {
   return execution.value
 }
 
+/**
+ * Settle a background one-shot run into a Task outcome without rejecting the
+ * task producer contract. Startup and cleanup failures become `failed`;
+ * a cancellation that aborted the child (and was not itself an
+ * `AggregateError`) becomes `killed`.
+ */
+async function settleStart(start: Promise<SubagentRun>, signal: AbortSignal): Promise<JobOutcome> {
+  try {
+    return await settleRun(await start)
+  } catch (error) {
+    return signal.aborted && !(error instanceof AggregateError)
+      ? { status: 'killed' }
+      : { status: 'failed', detail: String(error) }
+  }
+}
+
 /** Resolved instance options derived once from validated config. */
 interface ResolvedConfig {
   readonly subagentProvider: string
-  readonly executionMode: ExecutionMode
+  readonly backgroundMode: ExecutionMode
+  readonly enableRunInBackground: boolean
   readonly toolName: string
   readonly maxDepth?: number | 'provider-managed'
   readonly persona?: string
@@ -278,9 +338,18 @@ function resolveConfig(config: Config): ResolvedConfig {
       + '— remove the key or fill the filter',
     )
   }
+  const backgroundMode = config.backgroundMode ?? config.executionMode ?? 'continuable'
+  if (config.backgroundMode !== undefined && config.executionMode !== undefined
+    && config.backgroundMode !== config.executionMode) {
+    throw new Error(
+      'tool-subagent-router: `backgroundMode` and legacy `executionMode` disagree '
+      + `(${config.backgroundMode} vs ${config.executionMode}) — remove one of them`,
+    )
+  }
   return {
     subagentProvider: config.subagentProvider ?? 'spawn',
-    executionMode: config.executionMode ?? 'continuable',
+    backgroundMode,
+    enableRunInBackground: config.enableRunInBackground !== false,
     toolName: config.toolName ?? 'subagent_route',
     ...config.maxDepth !== undefined ? { maxDepth: config.maxDepth } : {},
     ...config.persona !== undefined ? { persona: config.persona } : {},
@@ -289,16 +358,52 @@ function resolveConfig(config: Config): ResolvedConfig {
   }
 }
 
+/** The model's optional scheduling request. */
+interface DelegationRunRequest {
+  run_in_background?: boolean
+}
+
+/** The resolved execution route for one call. */
+interface DelegationRunSpec {
+  runInBackground: boolean
+}
+
+/**
+ * Resolve the model's optional scheduling request into one execution route,
+ * mirroring the official `@deepseek-ai/dsh-tool-subagent` policy: with
+ * background enabled, `run_in_background` defaults to the instance's
+ * `backgroundMode` (`continuable` → background, `one-shot` → foreground);
+ * with background disabled, every call is foreground and a forged
+ * `run_in_background: true` is rejected.
+ */
+function resolveDelegationRun(
+  request: DelegationRunRequest,
+  options: { backgroundEnabled: boolean; continuable: boolean },
+): DelegationRunSpec {
+  if (!options.backgroundEnabled) {
+    if (request.run_in_background === true) {
+      throw new Error('run_in_background is disabled for this tool instance (enableRunInBackground: false)')
+    }
+    return { runInBackground: false }
+  }
+  return { runInBackground: request.run_in_background ?? options.continuable }
+}
+
 /**
  * Register the `subagent_route` tool (or the configured `toolName`) while the
  * configured backend provider is
  * available, mirroring the provider lifecycle so sibling load order and HMR
- * replacement cannot leave a dead tool registered.
- * @param ctx - context carrying the tool registry and subagent service.
+ * replacement cannot leave a dead tool registered. Continuable instances also
+ * contribute a `tool:<toolName>` system-prompt guidance section while the tool
+ * is live.
+ * @param ctx - context carrying the tool registry, subagent service, and
+ *   system-prompt registry.
  * @param config - validated plugin configuration.
  */
 export function apply(ctx: Context, config: Config): void {
   const resolved = resolveConfig(config)
+  const backgroundEnabled = resolved.enableRunInBackground
+  const continuable = resolved.backgroundMode === 'continuable'
   let disposeTool: (() => void) | undefined
 
   const mount = (provider: SubagentProvider): void => {
@@ -312,22 +417,27 @@ export function apply(ctx: Context, config: Config): void {
         + 'set maxDepth: \'provider-managed\' to leave the recursion budget to the provider',
       )
     }
-    if (resolved.executionMode === 'continuable' && provider.prepareContinuable === undefined) {
+    if (continuable && provider.prepareContinuable === undefined) {
       throw new Error(
         `tool-subagent-router: provider "${provider.name}" does not support continuable children `
         + '(no prepareContinuable capability)',
       )
     }
     const wording = providerWording(provider.inheritsParentContext)
-    const continuable = resolved.executionMode === 'continuable'
 
     disposeTool = ctx.tools.register(defineTool({
       name: resolved.toolName,
-      description: continuable
-        ? wording.description
-          + ' The child runs in its own conversation and returns a durable subagent id immediately '
-          + 'after its initial message is accepted. Use `send_message` with that id for later turns.'
-        : wording.description,
+      description: wording.description
+        + (backgroundEnabled
+          ? continuable
+            ? ' This tool runs in the background by default, immediately returns a durable subagent id, '
+              + 'and keeps the child conversation available for later turns. When that run settles, the '
+              + 'runtime sends the parent a notice containing its outcome and any final assistant message; '
+              + '`send_message` starts a later turn in the same child conversation. Set '
+              + '`run_in_background: false` only when your next action depends on receiving the result.'
+            : ' This call waits for the result by default. Set `run_in_background: true` to return a job '
+              + 'id; collect with `job_output` and stop with `job_kill`.'
+          : ' This call waits for the subagent and returns its result.'),
       parameters: {
         description: {
           type: 'string',
@@ -349,10 +459,28 @@ export function apply(ctx: Context, config: Config): void {
           required: true,
           description: 'The model id to use for this child conversation.',
         },
+        ...backgroundEnabled ? {
+          run_in_background: {
+            type: 'boolean',
+            description: continuable
+              ? 'Whether to run in the background and return a durable subagent id immediately. '
+                + 'Defaults to true. Set false to wait for the result when your next action depends on it.'
+              : 'Whether to run as a background job and return its id. Defaults to false; '
+                + 'collect with job_output or stop with job_kill.',
+          },
+        } : {},
       },
       output: {
         schema: {
           oneOf: [
+            {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                kind: { type: 'string', required: true, const: 'background' },
+                jobId: { type: 'string', required: true },
+              },
+            },
             {
               type: 'object',
               additionalProperties: false,
@@ -365,7 +493,7 @@ export function apply(ctx: Context, config: Config): void {
               type: 'object',
               additionalProperties: false,
               properties: {
-                kind: { type: 'string', required: true, const: 'one-shot' },
+                kind: { type: 'string', required: true, const: 'foreground' },
                 runId: { type: 'string', required: true },
                 output: { type: 'array', required: true, items: { type: 'json' } },
               },
@@ -374,16 +502,20 @@ export function apply(ctx: Context, config: Config): void {
         },
         render: (_args, value) => [{
           type: 'text',
-          text: value.kind === 'continuable'
-            ? `started continuable subagent ${value.subagentId}`
-            : outputValueText(value.output),
+          text: value.kind === 'background'
+            ? `started background subagent job ${value.jobId}`
+            : value.kind === 'continuable'
+              ? `started subagent ${value.subagentId}`
+              : outputValueText(value.output),
         }],
       },
       // Children never mutate the parent session. The continuable path's only
       // parent-owned write is the synchronous startContinuable inbox insertion;
-      // the one-shot path's child-session creation is serialized by the
-      // subagent service (DSH's own parallel-delegation tests cover it), so
-      // sibling delegations may overlap under the loop's rolling pool.
+      // the foreground path's child-session creation is serialized by the
+      // subagent service, and the background path's only parent-owned write is
+      // the synchronous jobs.start() registration (DSH's own parallel-delegation
+      // tests cover both), so sibling delegations may overlap under the loop's
+      // rolling pool.
       isConcurrencySafe: () => true,
       async execute(args, exec) {
         const parent = exec.agent
@@ -406,21 +538,51 @@ export function apply(ctx: Context, config: Config): void {
           ...maxDepth !== undefined ? { maxDepth } : {},
         }
 
-        if (continuable) {
-          const started = await ctx.subagents.startContinuable({
-            provider: resolved.subagentProvider,
-            label: args.description,
-            request,
-            signal: exec.signal,
-          })
-          return { kind: 'continuable' as const, subagentId: started.childId }
+        if (resolveDelegationRun(args, { backgroundEnabled, continuable }).runInBackground) {
+          if (continuable) {
+            const started = await ctx.subagents.startContinuable({
+              provider: resolved.subagentProvider,
+              label: args.description,
+              request,
+              signal: exec.signal,
+            })
+            return { kind: 'continuable' as const, subagentId: started.childId }
+          }
+
+          const jobs = ctx.get('jobs')
+          if (jobs === undefined) {
+            throw new Error('background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs')
+          }
+          return {
+            kind: 'background' as const,
+            jobId: jobs.start({
+              kind: 'subagent',
+              label: args.description,
+              owner: parent,
+              run: () => {
+                const controller = new AbortController()
+                return {
+                  cancel: (reason) => {
+                    controller.abort(reason ?? 'background subagent task killed')
+                  },
+                  done: settleStart(
+                    ctx.subagents.start(resolved.subagentProvider, {
+                      ...request,
+                      signal: controller.signal,
+                    }),
+                    controller.signal,
+                  ),
+                }
+              },
+            }),
+          }
         }
 
         const run: SubagentRun = await ctx.subagents.start(resolved.subagentProvider, {
           ...request,
           signal: exec.signal,
         })
-        return settleOneShotRun(run)
+        return settleForegroundRun(run)
       },
     }))
   }
@@ -439,5 +601,24 @@ export function apply(ctx: Context, config: Config): void {
     mount(present)
   } else {
     ctx.logger.info(`subagent provider "${resolved.subagentProvider}" not registered yet; the "${resolved.toolName}" tool will register when it appears`)
+  }
+
+  // Continuable instances guide the model toward background-by-default
+  // delegation, mirroring the official tool's system-prompt section. The
+  // section renders empty while the tool is absent (provider not yet
+  // registered or already removed), so HMR cannot leave stale guidance.
+  if (backgroundEnabled && continuable) {
+    ctx.systemPrompt.section({
+      name: `tool:${resolved.toolName}`,
+      order: SUBAGENT_SECTION_ORDER,
+      text: (context) => disposeTool === undefined
+        || ctx.tools.get(resolved.toolName, context.scope) === undefined
+        ? ''
+        : `Use ${resolved.toolName} in the background by default. Start independent delegations together `
+          + 'in one assistant message and continue useful work while they run. Set '
+          + '`run_in_background: false` only when your next action depends on that subagent\'s result. '
+          + 'When a background run settles, the runtime sends you a notice containing its outcome and any '
+          + 'final assistant message.',
+    })
   }
 }

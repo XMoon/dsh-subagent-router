@@ -128,7 +128,7 @@ async function bootForkHarness(options: { parentTurn?: boolean } = {}) {
 async function mountForkTool(h: Harness, config: Partial<tool.Config> = {}) {
   // The fork instance always registers under its product name.
   config = { toolName: 'subagent_fork_route', ...config }
-  await h.ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'fork', ...config })
+  await h.ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'fork', ...config })
 }
 
 afterEach(() => {
@@ -149,7 +149,7 @@ describe('fork one-shot semantics', () => {
       expect(result.isError).toBe(false)
       expect(text(result)).toBe('fork child answer')
       expect(result.value).toMatchObject({
-        kind: 'one-shot',
+        kind: 'foreground',
         runId: expect.any(String),
         output: [{ type: 'text', text: 'fork child answer' }],
       })

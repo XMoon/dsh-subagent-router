@@ -56,7 +56,7 @@ describe('dsh-subagent-router plugin export shape', () => {
   it('has the namespace-plugin export shape (no stray default) so the Loader keeps name/inject/Config/apply', () => {
     expect('default' in tool).toBe(false)
     expect(tool.name).toBe('tool-subagent-router')
-    expect(tool.inject).toEqual(['tools', 'subagents'])
+    expect(tool.inject).toEqual(['tools', 'subagents', 'systemPrompt'])
     expect(typeof tool.apply).toBe('function')
     expect(tool.Config).toBeDefined()
   })
@@ -207,7 +207,7 @@ describe('provider lifecycle / HMR', () => {
         start: async () => { throw new Error('unused') },
       })
       await expect(ctx.plugin(tool, {
-        executionMode: 'one-shot',
+        backgroundMode: 'one-shot',
         subagentProvider: 'no-depth',
         maxDepth: 3,
       })).rejects.toThrow(/cannot enforce maxDepth/)
@@ -251,18 +251,36 @@ describe('provider lifecycle / HMR', () => {
 })
 
 describe('Config', () => {
-  it('defaults subagentProvider to spawn, executionMode to continuable, toolName to subagent_route, maxDepth to 3', () => {
+  it('defaults subagentProvider to spawn, enableRunInBackground to true, toolName to subagent_route, maxDepth to 3', () => {
     const config = tool.Config({}) as unknown as Record<string, unknown>
     expect(config.subagentProvider).toBe('spawn')
-    expect(config.executionMode).toBe('continuable')
+    expect(config.enableRunInBackground).toBe(true)
     expect(config.toolName).toBe('subagent_route')
     expect(config.maxDepth).toBe(3)
   })
 
-  it('preserves omission of toolFilter and allowedProviders (no empty-allowlist materialization)', () => {
+  it('preserves omission of the mode keys, toolFilter, and allowedProviders (no materialized defaults)', () => {
     const config = tool.Config({}) as unknown as Record<string, unknown>
+    expect(config.backgroundMode).toBeUndefined()
+    expect(config.executionMode).toBeUndefined()
     expect(config.toolFilter).toBeUndefined()
     expect(config.allowedProviders).toBeUndefined()
+  })
+
+  it('resolves backgroundMode ?? executionMode ?? continuable, and rejects disagreement', () => {
+    // Canonical name wins when only it is set.
+    expect(tool.Config({ backgroundMode: 'one-shot' } as never).backgroundMode).toBe('one-shot')
+    // Legacy alias still works alone.
+    expect(tool.Config({ executionMode: 'one-shot' } as never).executionMode).toBe('one-shot')
+    // Both set and agreeing is fine.
+    expect(() => tool.Config({ backgroundMode: 'one-shot', executionMode: 'one-shot' } as never)).not.toThrow()
+    // Both set and disagreeing fails loud at apply (schema keeps both).
+    const h = new Context()
+    expect(() => tool.apply(h, {
+      backgroundMode: 'continuable',
+      executionMode: 'one-shot',
+      subagentProvider: 'spawn',
+    })).toThrow(/backgroundMode.*executionMode.*disagree/)
   })
 
   it('rejects an invalid maxDepth', () => {
@@ -300,22 +318,58 @@ describe('Config', () => {
 })
 
 describe('tool schema', () => {
-  it('exposes exactly description/prompt/provider/model, all required, no secret or mode params', async () => {
+  it('exposes description/prompt/provider/model plus optional run_in_background, no secret or mode params', async () => {
     const h = await bootHarness()
     try {
       await mountTool(h)
       const schema = h.ctx.tools.schemas().find(s => s.name === 'subagent_route')
       expect(schema).toBeDefined()
       const props = (schema!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
-      expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider'])
+      expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider', 'run_in_background'])
       const required = (schema!.parameters as { required?: string[] }).required ?? []
       expect(required.sort()).toEqual(['description', 'model', 'prompt', 'provider'])
-      for (const forbidden of ['api_key', 'base_url', 'max_tokens', 'run_in_background', 'subagent_provider', 'execution_mode']) {
+      for (const forbidden of ['api_key', 'base_url', 'max_tokens', 'subagent_provider', 'execution_mode', 'background_mode']) {
         expect(Object.keys(props)).not.toContain(forbidden)
       }
-      // Continuable mode documents the durable-id contract.
+      // Continuable mode documents the durable-id contract and the
+      // background-by-default scheduling.
       expect(schema!.description).toContain('send_message')
       expect(schema!.description).toContain('durable subagent id')
+      expect(schema!.description).toContain('run_in_background: false')
+      const runInBackground = props.run_in_background as { description?: string }
+      expect(runInBackground.description).toContain('Defaults to true')
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('one-shot mode documents the foreground default and job collection', async () => {
+    const h = await bootHarness({ withFork: true })
+    try {
+      await h.ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
+      const schema = h.ctx.tools.schemas().find(s => s.name === 'subagent_fork_route')
+      expect(schema).toBeDefined()
+      if (schema === undefined) throw new Error('expected the fork schema')
+      expect(schema.description).toContain('job_output')
+      expect(schema.description).toContain('job_kill')
+      const props = (schema.parameters as { properties?: Record<string, { description?: string }> }).properties ?? {}
+      expect(props.run_in_background?.description).toContain('Defaults to false')
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('enableRunInBackground: false removes run_in_background from the schema', async () => {
+    const h = await bootHarness()
+    try {
+      await mountTool(h, { enableRunInBackground: false })
+      const schema = h.ctx.tools.schemas().find(s => s.name === 'subagent_route')
+      expect(schema).toBeDefined()
+      const props = (schema!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
+      expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider'])
+      expect(schema!.description).toContain('waits for the subagent and returns its result')
     } finally {
       await h.ctx.fiber.dispose()
       h.cleanup()
@@ -325,7 +379,7 @@ describe('tool schema', () => {
   it('wording follows provider.inheritsParentContext: spawn says standalone prompt, fork says inherits', async () => {
     const h = await bootHarness({ withFork: true })
     try {
-      await h.ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
+      await h.ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
       const forkSchema = h.ctx.tools.schemas().find(s => s.name === 'subagent_fork_route')
       expect(forkSchema).toBeDefined()
       if (forkSchema === undefined) throw new Error('expected the fork schema')
@@ -352,7 +406,7 @@ describe('execution: continuable start', () => {
         model: 'mock',
       }, { agent: h.parent })
       expect(result.isError).toBe(false)
-      const match = /^started continuable subagent (\S+)$/.exec(text(result))
+      const match = /^started subagent (\S+)$/.exec(text(result))
       expect(match).not.toBeNull()
       const childId = match![1] as string
 
@@ -385,7 +439,7 @@ describe('execution: continuable start', () => {
         provider: 'mock',
         model: 'mock',
       }, { agent: h.parent })
-      const childId = /started continuable subagent (\S+)/.exec(text(started))![1] as string
+      const childId = /started subagent (\S+)/.exec(text(started))![1] as string
 
       const follow = await h.ctx.tools.execute({
         signal: testToolSignal,
@@ -421,7 +475,7 @@ describe('execution: continuable start', () => {
         provider: 'mock',
         model: 'mock',
       }, { agent: h.parent })
-      const childId = /started continuable subagent (\S+)/.exec(text(started))![1] as string
+      const childId = /started subagent (\S+)/.exec(text(started))![1] as string
       await waitNoActivation(h.ctx, childId)
 
       const follow = await h.ctx.tools.execute({
@@ -500,7 +554,7 @@ describe('execution: continuable start', () => {
         model: 'mock',
       }, { agent: h.parent })
       expect(result.isError).toBe(false)
-      await waitNoActivation(h.ctx, /started continuable subagent (\S+)/.exec(text(result))![1] as string)
+      await waitNoActivation(h.ctx, /started subagent (\S+)/.exec(text(result))![1] as string)
 
       const childRequest = h.adapter.requests[0]
       expect(childRequest).toBeDefined()
@@ -538,7 +592,7 @@ describe('execution: one-shot mode', () => {
   it('returns the child final output for a one-shot fork run', async () => {
     const h = await bootHarness({ withFork: true, script: [textResponse('fork child output')] })
     try {
-      await h.ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
+      await h.ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
       const result = await callStart(h.ctx, {
         description: 'fork task',
         prompt: 'analyze the completed turns',
@@ -547,7 +601,7 @@ describe('execution: one-shot mode', () => {
       }, { agent: h.parent, name: 'subagent_fork_route' })
       expect(result.isError).toBe(false)
       expect(result.value).toMatchObject({
-        kind: 'one-shot',
+        kind: 'foreground',
         runId: expect.any(String),
         output: [{ type: 'text', text: 'fork child output' }],
       })
@@ -561,7 +615,7 @@ describe('execution: one-shot mode', () => {
   it('maps a non-completed stop reason to an errored result with partial output', async () => {
     const h = await bootHarness({ withFork: true })
     try {
-      await h.ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
+      await h.ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
       // No script entry: the child's model call fails, which settles the run
       // with stopReason error and no output.
       const result = await callStart(h.ctx, {
@@ -593,7 +647,7 @@ describe('execution: one-shot mode', () => {
       await ctx.plugin(SubagentRuntime)
       const { mountScriptedOneShotProvider } = await import('./harness.ts')
       mountScriptedOneShotProvider(ctx, { name: 'scripted', reply: 'partial answer', stopReason })
-      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'scripted', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
+      await ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'scripted', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
 
       const result = await ctx.tools.execute({
         signal: testToolSignal,
@@ -620,7 +674,7 @@ describe('execution: one-shot mode', () => {
       await ctx.plugin(SubagentRuntime)
       const { mountScriptedOneShotProvider } = await import('./harness.ts')
       mountScriptedOneShotProvider(ctx, { name: 'double-fail', stopReason: 'error', disposeFails: true })
-      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'double-fail', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
+      await ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'double-fail', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
 
       const result = await ctx.tools.execute({
         signal: testToolSignal,
@@ -645,7 +699,7 @@ describe('execution: one-shot mode', () => {
       await ctx.plugin(SubagentRuntime)
       const { mountScriptedOneShotProvider } = await import('./harness.ts')
       mountScriptedOneShotProvider(ctx, { name: 'dispose-only-fail', reply: 'good output', disposeFails: true })
-      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'dispose-only-fail', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
+      await ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'dispose-only-fail', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
 
       const result = await ctx.tools.execute({
         signal: testToolSignal,
@@ -670,7 +724,7 @@ describe('execution: one-shot mode', () => {
       await ctx.plugin(SubagentRuntime)
       const { mountScriptedOneShotProvider } = await import('./harness.ts')
       mountScriptedOneShotProvider(ctx, { name: 'no-output', stopReason: 'refusal' })
-      await ctx.plugin(tool, { executionMode: 'one-shot', subagentProvider: 'no-output', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
+      await ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'no-output', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
 
       const result = await ctx.tools.execute({
         signal: testToolSignal,
@@ -682,6 +736,533 @@ describe('execution: one-shot mode', () => {
       expect(result.isError).toBe(true)
       expect(text(result)).toContain('declined')
       expect(text(result)).not.toContain('Partial output')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('appends the provider-authored diagnostic to a stop-reason error', async () => {
+    const ctx = new Context()
+    try {
+      const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+      await mountAgentLoopTestDependencies(ctx)
+      const SubagentRuntime = (await import('@deepseek-ai/dsh-subagent')).default
+      await ctx.plugin(SubagentRuntime)
+      const { mountScriptedOneShotProvider } = await import('./harness.ts')
+      mountScriptedOneShotProvider(ctx, {
+        name: 'with-diagnostic',
+        reply: 'partial answer',
+        stopReason: 'error',
+        diagnostic: 'provider connection reset',
+      })
+      await ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'with-diagnostic', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
+
+      const result = await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('with-diagnostic'),
+        name: 'subagent_fork_route',
+        arguments: { description: 'd', prompt: 'p', provider: 'mock', model: 'mock' },
+        agent: { id: SessionId('parent') } as never,
+      })
+      expect(result.isError).toBe(true)
+      expect(text(result)).toContain('subagent run failed')
+      expect(text(result)).toContain('Diagnostic: provider connection reset')
+      expect(text(result)).toContain('partial answer')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+})
+
+describe('execution: scheduling matrix (run_in_background)', () => {
+  it('continuable + run_in_background: false waits and returns the final output (foreground)', async () => {
+    const h = await bootHarness({ script: [textResponse('sync answer')] })
+    try {
+      await mountTool(h)
+      const result = await callStart(h.ctx, {
+        description: 'sync task',
+        prompt: 'answer now',
+        provider: 'mock',
+        model: 'mock',
+        run_in_background: false,
+      }, { agent: h.parent })
+      expect(result.isError).toBe(false)
+      expect(result.value).toMatchObject({
+        kind: 'foreground',
+        runId: expect.any(String),
+        output: [{ type: 'text', text: 'sync answer' }],
+      })
+      expect(text(result)).toBe('sync answer')
+      // The foreground child is a one-shot run, not a continuable child:
+      // the official discovery tool does not list it.
+      const runId = (result.value as { runId: string }).runId
+      const listing = await h.ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('sync-list'),
+        name: 'list_agents',
+        arguments: {},
+        agent: h.parent,
+      })
+      expect(listing.isError).toBe(false)
+      expect(text(listing)).not.toContain(runId)
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('continuable + run_in_background: true returns the durable subagent id (same as omitted)', async () => {
+    const h = await bootHarness({ script: [textResponse('bg answer')] })
+    try {
+      await mountTool(h)
+      const result = await callStart(h.ctx, {
+        description: 'bg task',
+        prompt: 'work in background',
+        provider: 'mock',
+        model: 'mock',
+        run_in_background: true,
+      }, { agent: h.parent })
+      expect(result.isError).toBe(false)
+      expect(result.value).toMatchObject({ kind: 'continuable', subagentId: expect.any(String) })
+      expect(text(result)).toMatch(/^started subagent \S+$/)
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('one-shot + run_in_background: false waits and returns the final output', async () => {
+    const h = await bootHarness({ withFork: true, script: [textResponse('fork sync answer')] })
+    try {
+      await h.ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
+      const result = await callStart(h.ctx, {
+        description: 'fork sync',
+        prompt: 'analyze',
+        provider: 'mock',
+        model: 'mock',
+        run_in_background: false,
+      }, { agent: h.parent, name: 'subagent_fork_route' })
+      expect(result.isError).toBe(false)
+      expect(result.value).toMatchObject({ kind: 'foreground', runId: expect.any(String) })
+      expect(text(result)).toBe('fork sync answer')
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('one-shot + run_in_background: true registers a background job and returns its id', async () => {
+    const h = await bootHarness({ withFork: true, withJobs: true, script: [textResponse('job answer')] })
+    try {
+      await h.ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
+      const result = await callStart(h.ctx, {
+        description: 'fork job',
+        prompt: 'work in background',
+        provider: 'mock',
+        model: 'mock',
+        run_in_background: true,
+      }, { agent: h.parent, name: 'subagent_fork_route' })
+      expect(result.isError).toBe(false)
+      expect(result.value).toMatchObject({ kind: 'background', jobId: expect.any(String) })
+      const jobId = (result.value as { jobId: string }).jobId
+      expect(jobId).toMatch(/^subagent-\d+$/)
+      expect(text(result)).toBe(`started background subagent job ${jobId}`)
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('enableRunInBackground: false rejects a forged run_in_background: true in execute', async () => {
+    const h = await bootHarness({ script: [textResponse('foreground only')] })
+    try {
+      await mountTool(h, { enableRunInBackground: false })
+      const result = await callStart(h.ctx, {
+        description: 'forged',
+        prompt: 'x',
+        provider: 'mock',
+        model: 'mock',
+        run_in_background: true,
+      }, { agent: h.parent })
+      expect(result.isError).toBe(true)
+      expect(text(result)).toContain('run_in_background is disabled for this tool instance')
+      // No child work happened.
+      expect(h.adapter.requests).toHaveLength(0)
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('enableRunInBackground: false still runs every call in the foreground', async () => {
+    const h = await bootHarness({ script: [textResponse('foreground answer')] })
+    try {
+      await mountTool(h, { enableRunInBackground: false })
+      const result = await callStart(h.ctx, {
+        description: 'foreground',
+        prompt: 'answer',
+        provider: 'mock',
+        model: 'mock',
+      }, { agent: h.parent })
+      expect(result.isError).toBe(false)
+      expect(result.value).toMatchObject({ kind: 'foreground', runId: expect.any(String) })
+      expect(text(result)).toBe('foreground answer')
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('fails loud when a background one-shot call finds no jobs service', async () => {
+    const h = await bootHarness({ withFork: true })
+    try {
+      await h.ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
+      const result = await callStart(h.ctx, {
+        description: 'no jobs',
+        prompt: 'x',
+        provider: 'mock',
+        model: 'mock',
+        run_in_background: true,
+      }, { agent: h.parent, name: 'subagent_fork_route' })
+      expect(result.isError).toBe(true)
+      expect(text(result)).toContain('background jobs unavailable')
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+})
+
+describe('background one-shot jobs', () => {
+  it('collects the child output with job_output after settlement', async () => {
+    const h = await bootHarness({ withFork: true, withJobs: true, script: [textResponse('job answer')] })
+    try {
+      await h.ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
+      const started = await callStart(h.ctx, {
+        description: 'fork job',
+        prompt: 'work in background',
+        provider: 'mock',
+        model: 'mock',
+        run_in_background: true,
+      }, { agent: h.parent, name: 'subagent_fork_route' })
+      const jobId = (started.value as { jobId: string }).jobId
+
+      const read = await h.ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('job-read-1'),
+        name: 'job_output',
+        arguments: { job_id: jobId, wait: true, timeout_ms: 5_000 },
+        agent: h.parent,
+      })
+      expect(read.isError).toBe(false)
+      expect(text(read)).toContain('job answer')
+      expect(text(read)).toContain('[status: completed]')
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('settles a failing child as a failed job', async () => {
+    const ctx = new Context()
+    try {
+      const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+      await mountAgentLoopTestDependencies(ctx)
+      const AgentLoop = (await import('@deepseek-ai/dsh-agent-loop')).default
+      await ctx.plugin(AgentLoop, { agents: [] })
+      const SubagentRuntime = (await import('@deepseek-ai/dsh-subagent')).default
+      await ctx.plugin(SubagentRuntime)
+      const LocalJobRegistry = (await import('@deepseek-ai/dsh-jobs-local')).default
+      await ctx.plugin(LocalJobRegistry)
+      const toolJobs = await import('@deepseek-ai/dsh-tool-jobs')
+      await ctx.plugin(toolJobs)
+      const { mountScriptedOneShotProvider } = await import('./harness.ts')
+      mountScriptedOneShotProvider(ctx, { name: 'failing-job', stopReason: 'error' })
+      await ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'failing-job', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
+
+      const parent = ctx.agentLoop.create(SessionId('job-parent'), { provider: 'mock', model: 'mock' })
+      const started = await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('job-fail-start'),
+        name: 'subagent_fork_route',
+        arguments: { description: 'd', prompt: 'p', provider: 'mock', model: 'mock', run_in_background: true },
+        agent: parent,
+      })
+      expect(started.isError).toBe(false)
+      const jobId = (started.value as { jobId: string }).jobId
+
+      const read = await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('job-fail-read'),
+        name: 'job_output',
+        arguments: { job_id: jobId, wait: true, timeout_ms: 5_000 },
+        agent: parent,
+      })
+      expect(read.isError).toBe(false)
+      expect(text(read)).toContain('[status: failed')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('job_kill aborts the child and settles the job as killed', async () => {
+    const h = await bootHarness({ withFork: true, withJobs: true, script: ['hang'] })
+    try {
+      await h.ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
+      const started = await callStart(h.ctx, {
+        description: 'kill me',
+        prompt: 'hang forever',
+        provider: 'mock',
+        model: 'mock',
+        run_in_background: true,
+      }, { agent: h.parent, name: 'subagent_fork_route' })
+      const jobId = (started.value as { jobId: string }).jobId
+
+      // The child is in flight (hanging on the adapter) before the kill.
+      await vi.waitFor(() => {
+        expect(h.adapter.requests.length).toBe(1)
+      }, { timeout: 5_000 })
+
+      const killed = await h.ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('job-kill-1'),
+        name: 'job_kill',
+        arguments: { job_id: jobId, reason: 'test kill' },
+        agent: h.parent,
+      })
+      expect(killed.isError).toBe(false)
+      expect(text(killed)).toContain('cancellation')
+
+      const read = await h.ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('job-kill-read'),
+        name: 'job_output',
+        arguments: { job_id: jobId, wait: true, timeout_ms: 5_000 },
+        agent: h.parent,
+      })
+      expect(read.isError).toBe(false)
+      expect(text(read)).toContain('[status: killed]')
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('maps a startup rejection to a killed job when the task signal aborted', async () => {
+    const ctx = new Context()
+    try {
+      const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+      await mountAgentLoopTestDependencies(ctx)
+      const AgentLoop = (await import('@deepseek-ai/dsh-agent-loop')).default
+      await ctx.plugin(AgentLoop, { agents: [] })
+      const SubagentRuntime = (await import('@deepseek-ai/dsh-subagent')).default
+      await ctx.plugin(SubagentRuntime)
+      const LocalJobRegistry = (await import('@deepseek-ai/dsh-jobs-local')).default
+      await ctx.plugin(LocalJobRegistry)
+      const toolJobs = await import('@deepseek-ai/dsh-tool-jobs')
+      await ctx.plugin(toolJobs)
+      // A provider whose start() rejects when the task-owned signal fires:
+      // the startup-cancellation path of the background task.
+      ctx.subagents.registerProvider({
+        name: 'abort-start',
+        capabilities: { outputSchema: false, depthLimit: true, toolFilter: true, persona: true },
+        inheritsParentContext: false,
+        start: async (request) => {
+          await new Promise<void>((_resolve, reject) => {
+            if (request.signal.aborted) { reject(new Error('aborted')); return }
+            request.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          })
+          throw new Error('unreachable')
+        },
+      })
+      await ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'abort-start', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
+
+      const parent = ctx.agentLoop.create(SessionId('job-parent-kill'), { provider: 'mock', model: 'mock' })
+      const started = await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('job-kill-start'),
+        name: 'subagent_fork_route',
+        arguments: { description: 'd', prompt: 'p', provider: 'mock', model: 'mock', run_in_background: true },
+        agent: parent,
+      })
+      expect(started.isError).toBe(false)
+      const jobId = (started.value as { jobId: string }).jobId
+
+      const killed = await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('job-kill-2'),
+        name: 'job_kill',
+        arguments: { job_id: jobId },
+        agent: parent,
+      })
+      expect(killed.isError).toBe(false)
+
+      const read = await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('job-kill-read-2'),
+        name: 'job_output',
+        arguments: { job_id: jobId, wait: true, timeout_ms: 5_000 },
+        agent: parent,
+      })
+      expect(read.isError).toBe(false)
+      expect(text(read)).toContain('[status: killed]')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('maps a startup rejection to a failed job when no cancellation happened', async () => {
+    const ctx = new Context()
+    try {
+      const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+      await mountAgentLoopTestDependencies(ctx)
+      const AgentLoop = (await import('@deepseek-ai/dsh-agent-loop')).default
+      await ctx.plugin(AgentLoop, { agents: [] })
+      const SubagentRuntime = (await import('@deepseek-ai/dsh-subagent')).default
+      await ctx.plugin(SubagentRuntime)
+      const LocalJobRegistry = (await import('@deepseek-ai/dsh-jobs-local')).default
+      await ctx.plugin(LocalJobRegistry)
+      const toolJobs = await import('@deepseek-ai/dsh-tool-jobs')
+      await ctx.plugin(toolJobs)
+      // A provider whose start() rejects immediately: the startup-failure
+      // path of the background task (no cancellation involved).
+      ctx.subagents.registerProvider({
+        name: 'explode-start',
+        capabilities: { outputSchema: false, depthLimit: true, toolFilter: true, persona: true },
+        inheritsParentContext: false,
+        start: async () => { throw new Error('startup exploded') },
+      })
+      await ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'explode-start', toolName: 'subagent_fork_route', maxDepth: 'provider-managed' })
+
+      const parent = ctx.agentLoop.create(SessionId('job-parent-fail'), { provider: 'mock', model: 'mock' })
+      const started = await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('job-fail-start-2'),
+        name: 'subagent_fork_route',
+        arguments: { description: 'd', prompt: 'p', provider: 'mock', model: 'mock', run_in_background: true },
+        agent: parent,
+      })
+      expect(started.isError).toBe(false)
+      const jobId = (started.value as { jobId: string }).jobId
+
+      const read = await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('job-fail-read-2'),
+        name: 'job_output',
+        arguments: { job_id: jobId, wait: true, timeout_ms: 5_000 },
+        agent: parent,
+      })
+      expect(read.isError).toBe(false)
+      expect(text(read)).toContain('[status: failed')
+      expect(text(read)).toContain('startup exploded')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('enforces allowedProviders before any job is created on the background path', async () => {
+    const h = await bootHarness({ withFork: true, withJobs: true })
+    try {
+      await h.ctx.plugin(tool, {
+        backgroundMode: 'one-shot',
+        subagentProvider: 'fork',
+        toolName: 'subagent_fork_route',
+        allowedProviders: ['allowed'],
+      })
+      const result = await callStart(h.ctx, {
+        description: 'denied job',
+        prompt: 'x',
+        provider: 'denied',
+        model: 'mock',
+        run_in_background: true,
+      }, { agent: h.parent, name: 'subagent_fork_route' })
+      expect(result.isError).toBe(true)
+      expect(text(result)).toContain('"denied" is not allowed')
+      // No job was registered.
+      const listing = await h.ctx.tools.execute({
+        signal: testToolSignal,
+        callId: CallId('job-denied-list'),
+        name: 'job_list',
+        arguments: {},
+        agent: h.parent,
+      })
+      expect(listing.isError).toBe(false)
+      expect(text(listing)).toBe('(no background jobs)')
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+})
+
+describe('system prompt guidance', () => {
+  it('continuable + background contributes a tool:<name> section telling the model to delegate in the background by default', async () => {
+    const h = await bootHarness()
+    try {
+      await mountTool(h)
+      const assembly = await h.ctx.systemPrompt.assemble()
+      const section = assembly.sections.find(s => s.name === 'tool:subagent_route')
+      expect(section).toBeDefined()
+      expect(section!.text).toContain('Use subagent_route in the background by default')
+      expect(section!.text).toContain('run_in_background: false')
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('one-shot mode contributes no system-prompt section', async () => {
+    const h = await bootHarness({ withFork: true })
+    try {
+      await h.ctx.plugin(tool, { backgroundMode: 'one-shot', subagentProvider: 'fork', toolName: 'subagent_fork_route' })
+      const assembly = await h.ctx.systemPrompt.assemble()
+      expect(assembly.sections.some(s => s.name === 'tool:subagent_fork_route')).toBe(false)
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('enableRunInBackground: false contributes no system-prompt section', async () => {
+    const h = await bootHarness()
+    try {
+      await mountTool(h, { enableRunInBackground: false })
+      const assembly = await h.ctx.systemPrompt.assemble()
+      expect(assembly.sections.some(s => s.name === 'tool:subagent_route')).toBe(false)
+    } finally {
+      await h.ctx.fiber.dispose()
+      h.cleanup()
+    }
+  })
+
+  it('renders empty while the provider is absent, and follows provider HMR (appears, then disappears)', async () => {
+    const ctx = new Context()
+    try {
+      const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+      await mountAgentLoopTestDependencies(ctx)
+      const SubagentRuntime = (await import('@deepseek-ai/dsh-subagent')).default
+      await ctx.plugin(SubagentRuntime)
+      const SubagentSpawn = await import('@deepseek-ai/dsh-subagent-spawn-in-process')
+
+      // Provider absent: the section exists but renders empty.
+      tool.apply(ctx, { subagentProvider: 'guidance-spawn' })
+      let assembly = await ctx.systemPrompt.assemble()
+      let section = assembly.sections.find(s => s.name === 'tool:subagent_route')
+      expect(section).toBeDefined()
+      expect(section!.text).toBe('')
+
+      // Provider appears: the tool registers and the guidance renders.
+      const providerFiber = await ctx.plugin(SubagentSpawn, { providerName: 'guidance-spawn' })
+      assembly = await ctx.systemPrompt.assemble()
+      section = assembly.sections.find(s => s.name === 'tool:subagent_route')
+      expect(section!.text).toContain('background by default')
+
+      // Provider removed: the tool unregisters and the guidance goes empty
+      // again (no stale HMR guidance).
+      await providerFiber.dispose()
+      assembly = await ctx.systemPrompt.assemble()
+      section = assembly.sections.find(s => s.name === 'tool:subagent_route')
+      expect(section!.text).toBe('')
     } finally {
       await ctx.fiber.dispose()
     }

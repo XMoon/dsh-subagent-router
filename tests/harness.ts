@@ -15,6 +15,7 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
@@ -24,6 +25,7 @@ import * as SubagentSpawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import * as control from '@deepseek-ai/dsh-tool-subagent-control'
 import * as listAgents from '@deepseek-ai/dsh-tool-subagent-control/list-agents'
 import * as officialToolSubagent from '@deepseek-ai/dsh-tool-subagent'
+import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 
 /** Scripted text-only model response. */
@@ -84,6 +86,12 @@ export interface HarnessOptions {
   /** Whether to mount the fork provider under its default name. */
   withFork?: boolean
   /**
+   * Whether to mount the background-job registry (`ctx.jobs`) and the
+   * official `job_output` / `job_kill` / `job_list` tools, so one-shot
+   * background delegations can be collected and stopped.
+   */
+  withJobs?: boolean
+  /**
    * Whether to keep the stand-in parent's own turns out of the model corpus
    * (default true). Tests that need the parent to form REAL completed turns
    * (fork inheritance) set this to false and size the script accordingly.
@@ -141,6 +149,10 @@ export async function bootHarness(options: HarnessOptions = {}): Promise<Harness
   await ctx.plugin(SubagentRuntime)
   await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
   if (options.withFork !== false) await ctx.plugin(SubagentFork, { providerName: 'fork' })
+  if (options.withJobs === true) {
+    await ctx.plugin(LocalJobRegistry)
+    await ctx.plugin(toolJobs)
+  }
   // The session-projection registry backs the official `list_agents` control
   // tool's durable enumeration (dsh-subagent registers its projection units
   // when the registry appears).
@@ -204,6 +216,8 @@ export interface ScriptedProviderOptions {
   reply?: string
   /** Terminal result reason; `'frobnicated'` exercises the unknown-reason arm. */
   stopReason?: 'completed' | 'aborted' | 'error' | 'max-tokens' | 'refusal' | 'frobnicated'
+  /** Provider-authored failure detail appended to stop-reason errors. */
+  diagnostic?: string
   /** Whether `dispose()` rejects. */
   disposeFails?: boolean
 }
@@ -225,6 +239,7 @@ export function mountScriptedOneShotProvider(ctx: Context, options: ScriptedProv
         result: Promise.resolve({
           output,
           stopReason: (options.stopReason ?? 'completed') as SubagentResult['stopReason'],
+          ...options.diagnostic !== undefined ? { diagnostic: options.diagnostic } : {},
         }),
         dispose: options.disposeFails
           ? async () => { throw new Error('scripted dispose failed') }

@@ -7,11 +7,16 @@
 # patch, not here.
 #
 # Both instances expose the same model-facing parameters (description /
-# prompt / provider / model) and never shadow the official tools
-# (subagent / subagent_fork / send_message / interrupt_agent / list_agents):
-# - subagent_route      : fresh child, dynamic route, continuable (durable id)
+# prompt / provider / model / optional run_in_background) and never shadow the
+# official tools (subagent / subagent_fork / send_message / interrupt_agent /
+# list_agents):
+# - subagent_route      : fresh child, dynamic route, continuable by default
+#                         (durable id; run_in_background: false waits for the
+#                         final output)
 # - subagent_fork_route : inherits parent completed turns, dynamic route,
-#                         one-shot (final result, not send_message-able)
+#                         one-shot by default (final result; run_in_background:
+#                         true returns a background job id for job_output /
+#                         job_kill)
 
 - insert:
     - id: tool-subagent-router
@@ -19,12 +24,14 @@
       config:
         subagentProvider: spawn
         toolName: subagent_route
-        executionMode: continuable
+        backgroundMode: continuable
+        enableRunInBackground: true
         maxDepth: 3
     - id: tool-subagent-router-fork
       name: '@xmoon76/dsh-subagent-router'
       config:
         subagentProvider: fork
         toolName: subagent_fork_route
-        executionMode: one-shot
+        backgroundMode: one-shot
+        enableRunInBackground: true
         maxDepth: 3

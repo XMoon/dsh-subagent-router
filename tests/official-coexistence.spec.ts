@@ -159,11 +159,12 @@ describe('official tool coexistence', () => {
       await h.ctx.plugin(tool, { executionMode: 'continuable', subagentProvider: 'spawn' })
       const router = h.ctx.tools.schemas().find(s => s.name === 'subagent_route')
       expect(router).toBeDefined()
-      // The router schema exposes exactly description/prompt/provider/model.
+      // The router schema exposes description/prompt/provider/model plus the
+      // optional run_in_background scheduling override.
       const props = (router!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
-      expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider'])
+      expect(Object.keys(props).sort()).toEqual(['description', 'model', 'prompt', 'provider', 'run_in_background'])
       // It does not expose official-only parameters.
-      for (const forbidden of ['run_in_background', 'subagent_id', 'agent_id', 'scope', 'message']) {
+      for (const forbidden of ['subagent_id', 'agent_id', 'scope', 'message']) {
         expect(Object.keys(props)).not.toContain(forbidden)
       }
     } finally {
@@ -186,7 +187,7 @@ describe('official tool coexistence', () => {
         model: 'mock',
       })
       expect(spawn.isError).toBe(false)
-      const spawnMatch = /^started continuable subagent (\S+)$/.exec(text(spawn))
+      const spawnMatch = /^started subagent (\S+)$/.exec(text(spawn))
       expect(spawnMatch).not.toBeNull()
       const childId = spawnMatch![1] as string
       await waitNoActivation(h, childId)
